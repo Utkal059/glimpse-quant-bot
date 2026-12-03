@@ -82,6 +82,18 @@ class Settings(BaseSettings):
     enable_timesfm: bool = True
     enable_spot_websocket: bool = True
 
+    # --- Spot quote currency (external_feeds.py) -----------------------------
+    # Binance quotes in USDT, Coinbase and Kraken in USD; the two differ by a
+    # basis (8.5-17.4 bp measured). Every quote is converted into
+    # `settlement_quote` with the USDT/USD rate before the median. If the rate
+    # is unavailable or outside `usdt_rate_bounds`, only venues already quoting
+    # the settlement currency are used; with none, the unconverted median is
+    # used and `basis_ambiguity_nats` is added to the forecast's KL radius.
+    settlement_quote: Literal["USD", "USDT"] = "USD"
+    usdt_rate_ttl_seconds: float = Field(default=60.0, gt=0, le=3600)
+    usdt_rate_bounds: tuple[float, float] = (0.95, 1.05)
+    basis_ambiguity_nats: float = Field(default=0.01, ge=0, le=0.5)
+
     # --- P vs Q pricing kernel (pricing_kernel.py) --------------------------
     # f_P(k) = f_Q(k) exp(gamma k - xi_a(k) k^2) / Z, xi fitted so that
     # Var_P = Var_HAR^blend * (Var_Q / prior_ratio)^(1 - blend), clipped to
@@ -249,6 +261,9 @@ class Settings(BaseSettings):
             raise ValueError("fallback ensemble weights must not all be zero")
         if self.min_seconds_to_expiry >= self.max_horizon_hours * 3600:
             raise ValueError("min_seconds_to_expiry must be below max_horizon_hours")
+        low, high = self.usdt_rate_bounds
+        if not 0.0 < low < 1.0 < high:
+            raise ValueError("usdt_rate_bounds must satisfy 0 < low < 1 < high")
         if self.wallet_unit is not None and not self.wallet_key:
             raise ValueError("wallet_unit needs wallet_key")
         if (

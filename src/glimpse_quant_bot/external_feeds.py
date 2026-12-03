@@ -13,6 +13,10 @@ no ``yfinance``:
 
 :class:`MarketDataHub` is the single entry point. Spot is the median across
 all healthy venues; candles, books and funding fall through a priority list.
+Binance quotes in USDT while Coinbase and Kraken quote in USD, and the two
+differ by a basis of order 10 bp -- far inside the 1% outlier filter. Every
+spot quote is therefore converted into one settlement currency with the
+USDT/USD rate (Kraken and Coinbase ``USDT-USD``) *before* the median.
 A per-venue circuit breaker stops a failing venue from being retried on every
 call, and the TTL cache serves a slightly stale value rather than failing when
 every venue is down.
@@ -30,7 +34,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any, Final, TypeVar
+from typing import TYPE_CHECKING, Any, Final, Literal, TypeVar
 
 import httpx
 import structlog
@@ -38,9 +42,13 @@ import websockets
 
 from glimpse_quant_bot.types import AssetType
 
+if TYPE_CHECKING:
+    from glimpse_quant_bot.config import Settings
+
 log = structlog.get_logger(__name__)
 
 T = TypeVar("T")
+QuoteCurrency = Literal["USD", "USDT"]
 
 USER_AGENT: Final[str] = "glimpse-quant-bot/0.1"
 HTTP_TIMEOUT_SECONDS: Final[float] = 8.0
@@ -130,8 +138,33 @@ class OptionQuote:
 @dataclass(frozen=True, slots=True)
 class SpotQuote:
     price: float
+    """Median mid in ``quote`` currency."""
     sources: tuple[str, ...]
     ts: float
+    quote: QuoteCurrency = "USD"
+    basis_adjusted: bool = True
+    """``False`` when USD and USDT quotes had to be pooled unconverted (no usable
+    USDT/USD rate and no venue quoting the settlement currency)."""
+    usdt_usd: float | None = None
+    """USD per USDT used for the conversion, when one was available."""
+    basis_bps: float | None = None
+    """Diagnostic: ``1e4 (USDT-venue median / USD-venue median - 1)`` from raw quotes."""
+
+    @property
+    def usd_to_quote(self) -> float | None:
+        """Multiplier from a USD amount (e.g. a Deribit forward) into ``quote``."""
+        if self.quote == "USD":
+            return 1.0
+        return None if self.usdt_usd is None else 1.0 / self.usdt_usd
+
+
+def convert_quote(
+    price: float, source: QuoteCurrency, target: QuoteCurrency, usdt_usd: float
+) -> float:
+    """Re-express ``price`` from ``source`` into ``target`` (``usdt_usd`` = USD per USDT)."""
+    if source == target:
+        return price
+    return price * usdt_usd if source == "USDT" else price / usdt_usd
 
 
 class TTLCache:
@@ -172,6 +205,8 @@ class _Venue(ABC):
 
     name: str
     symbols: Mapping[AssetType, str]
+    quote: QuoteCurrency = "USD"
+    """Currency of every price this venue returns."""
 
     def __init__(self, http: httpx.AsyncClient) -> None:
         self._http = http
@@ -200,7 +235,7 @@ class _Venue(ABC):
 
     @abstractmethod
     async def ticker(self, asset: AssetType) -> float:
-        """Best bid/ask mid price in USD."""
+        """Best bid/ask mid price in the venue's ``quote`` currency."""
 
     @abstractmethod
     async def candles(self, asset: AssetType, interval_seconds: int, limit: int) -> list[Candle]:
@@ -213,6 +248,7 @@ class _Venue(ABC):
 
 class BinanceSpot(_Venue):
     name = "binance"
+    quote: QuoteCurrency = "USDT"
     symbols: Mapping[AssetType, str] = {
         AssetType.BTC: "BTCUSDT",
         AssetType.ETH: "ETHUSDT",
@@ -288,6 +324,11 @@ class CoinbaseSpot(_Venue):
         data = await self._get_json(f"{self._BASE}/products/{self.symbols[asset]}/ticker")
         return 0.5 * (float(data["bid"]) + float(data["ask"]))
 
+    async def usdt_usd(self) -> float:
+        """USD per USDT (``USDT-USD`` mid)."""
+        data = await self._get_json(f"{self._BASE}/products/USDT-USD/ticker")
+        return 0.5 * (float(data["bid"]) + float(data["ask"]))
+
     async def candles(self, asset: AssetType, interval_seconds: int, limit: int) -> list[Candle]:
         if interval_seconds not in self._GRANULARITIES:
             raise FeedError(f"coinbase has no {interval_seconds}s candles")
@@ -341,6 +382,17 @@ class KrakenSpot(_Venue):
     async def ticker(self, asset: AssetType) -> float:
         data = await self._result("Ticker", {"pair": self.symbols[asset]})
         return 0.5 * (float(data["b"][0]) + float(data["a"][0]))
+
+    async def usdt_usd(self) -> float:
+        """USD per USDT (``USDTZUSD`` mid, falling back to ``USDTUSD``)."""
+        last_error: Exception | None = None
+        for pair in ("USDTZUSD", "USDTUSD"):
+            try:
+                data = await self._result("Ticker", {"pair": pair})
+                return 0.5 * (float(data["b"][0]) + float(data["a"][0]))
+            except (FeedError, httpx.HTTPError, ValueError, KeyError, IndexError, TypeError) as exc:
+                last_error = exc
+        raise FeedError(f"kraken USDT/USD unavailable: {last_error!r}")
 
     async def candles(self, asset: AssetType, interval_seconds: int, limit: int) -> list[Candle]:
         if interval_seconds % 60 != 0:
@@ -503,13 +555,26 @@ class MarketDataHub:
     FUNDING_TTL = 120.0
     OPTIONS_TTL = 30.0
     OUTLIER_TOLERANCE = 0.01
+    USDT_RATE_TIMEOUT = 3.0
+    """Seconds one USDT/USD source may take before it is skipped for this fetch."""
+    USDT_RATE_RETRY_SECONDS = 30.0
+    """After a failed USDT/USD fetch, wait this long before asking again (no
+    retry storm on every 2 s spot refresh while the USD venues are down)."""
 
     def __init__(
         self,
         assets: Sequence[AssetType],
         http: httpx.AsyncClient | None = None,
         enable_websocket: bool = True,
+        *,
+        settlement_quote: QuoteCurrency = "USD",
+        usdt_rate_ttl_seconds: float = 60.0,
+        usdt_rate_bounds: tuple[float, float] = (0.95, 1.05),
     ) -> None:
+        self._settlement_quote: QuoteCurrency = settlement_quote
+        self._usdt_rate_ttl = usdt_rate_ttl_seconds
+        self._usdt_rate_bounds = usdt_rate_bounds
+        self._usdt_retry_at = 0.0
         self._owns_http = http is None
         self._http = http or httpx.AsyncClient(
             timeout=HTTP_TIMEOUT_SECONDS, headers={"User-Agent": USER_AGENT}
@@ -523,6 +588,23 @@ class MarketDataHub:
         self._options = DeribitOptions(self._http)
         self._cache = TTLCache()
         self._stream = BinanceTickerStream(assets) if enable_websocket else None
+
+    @classmethod
+    def for_settings(
+        cls,
+        settings: Settings,
+        http: httpx.AsyncClient | None = None,
+        enable_websocket: bool | None = None,
+    ) -> MarketDataHub:
+        """A hub with the configured assets and spot quote-currency handling."""
+        return cls(
+            settings.assets,
+            http,
+            settings.enable_spot_websocket if enable_websocket is None else enable_websocket,
+            settlement_quote=settings.settlement_quote,
+            usdt_rate_ttl_seconds=settings.usdt_rate_ttl_seconds,
+            usdt_rate_bounds=settings.usdt_rate_bounds,
+        )
 
     async def start(self) -> None:
         if self._stream is not None:
@@ -558,18 +640,62 @@ class MarketDataHub:
         raise FeedError(f"no venue could serve {what} for {asset.value}: {errors}")
 
     async def spot(self, asset: AssetType) -> SpotQuote:
-        """Median mid price across every healthy venue, outliers removed."""
+        """Median mid price across every healthy venue in the settlement
+        currency, outliers removed."""
         return await self._cache.get(
             f"spot:{asset.value}", self.SPOT_TTL, lambda: self._spot(asset)
         )
 
+    async def usdt_usd(self) -> float | None:
+        """USD per USDT (median of Kraken and Coinbase), or ``None`` if unavailable
+        or outside ``usdt_rate_bounds``. Cached for ``usdt_rate_ttl_seconds``; a
+        stale value is served for up to five minutes while both sources fail."""
+        if time.monotonic() < self._usdt_retry_at:
+            return None
+        try:
+            rate = await self._cache.get("usdt_usd", self._usdt_rate_ttl, self._fetch_usdt_usd)
+        except FeedError as exc:
+            self._usdt_retry_at = time.monotonic() + min(
+                self.USDT_RATE_RETRY_SECONDS, self._usdt_rate_ttl
+            )
+            log.warning("feed.usdt_rate_unavailable", error=str(exc))
+            return None
+        low, high = self._usdt_rate_bounds
+        if not low <= rate <= high:
+            log.warning("feed.usdt_rate_out_of_bounds", rate=rate, low=low, high=high)
+            return None
+        return rate
+
+    async def _fetch_usdt_usd(self) -> float:
+        # Not routed through ``_call``: a missing USDT pair must not trip the
+        # venue's circuit breaker for its spot prices. A venue whose breaker is
+        # already open is skipped, and each source gets a short timeout.
+        sources = [
+            venue
+            for venue in self._venues
+            if isinstance(venue, KrakenSpot | CoinbaseSpot) and venue.healthy
+        ]
+        results = await asyncio.gather(
+            *(asyncio.wait_for(venue.usdt_usd(), self.USDT_RATE_TIMEOUT) for venue in sources),
+            return_exceptions=True,
+        )
+        rates = [
+            rate
+            for rate in results
+            if isinstance(rate, float) and math.isfinite(rate) and rate > 0.0
+        ]
+        if not rates:
+            errors = [repr(item) for item in results if isinstance(item, BaseException)]
+            raise FeedError(f"no USDT/USD rate: {errors}")
+        return float(statistics.median(rates))
+
     async def _spot(self, asset: AssetType) -> SpotQuote:
-        async def one(venue: _Venue) -> tuple[str, float]:
+        async def one(venue: _Venue) -> tuple[str, QuoteCurrency, float]:
             if venue.name == "binance" and self._stream is not None:
                 pushed = self._stream.mid(asset)
                 if pushed is not None:
-                    return venue.name, pushed
-            return venue.name, await self._call(venue, venue.ticker(asset))
+                    return venue.name, venue.quote, pushed
+            return venue.name, venue.quote, await self._call(venue, venue.ticker(asset))
 
         results = await asyncio.gather(
             *(one(venue) for venue in self._candidates(asset)), return_exceptions=True
@@ -577,12 +703,58 @@ class MarketDataHub:
         quotes = [item for item in results if not isinstance(item, BaseException)]
         if not quotes:
             raise FeedError(f"no venue returned a spot price for {asset.value}")
-        median = statistics.median(price for _, price in quotes)
-        kept = [(n, p) for n, p in quotes if abs(p / median - 1.0) <= self.OUTLIER_TOLERANCE]
+        target = self._settlement_quote
+        needs_rate = target != "USD" or any(quote != target for _, quote, _ in quotes)
+        rate = await self.usdt_usd() if needs_rate else None
+
+        raw_usd = [price for _, quote, price in quotes if quote == "USD"]
+        raw_usdt = [price for _, quote, price in quotes if quote == "USDT"]
+        basis_bps = (
+            1.0e4 * (statistics.median(raw_usdt) / statistics.median(raw_usd) - 1.0)
+            if raw_usd and raw_usdt
+            else None
+        )
+
+        adjusted = True
+        if rate is not None:
+            usable = [
+                (name, convert_quote(price, quote, target, rate)) for name, quote, price in quotes
+            ]
+        else:
+            usable = [(name, price) for name, quote, price in quotes if quote == target]
+            if not usable:
+                # Nothing quotes the settlement currency and nothing converts it:
+                # use the raw median, flagged so the forecast widens its KL radius.
+                usable = [(name, price) for name, _, price in quotes]
+                adjusted = False
+                log.warning(
+                    "feed.basis_unadjusted",
+                    asset=asset.value,
+                    target=target,
+                    sources=[name for name, _, _ in quotes],
+                )
+        # Outlier reference: the median of every venue that answered. A ~10 bp
+        # basis is negligible against the 1% tolerance, and using all venues
+        # keeps a third opinion when only two prices are usable (with two, the
+        # median is their mean and one bad print would reject both).
+        reference = statistics.median(
+            convert_quote(price, quote, target, rate) if rate is not None else price
+            for _, quote, price in quotes
+        )
+        kept = [(n, p) for n, p in usable if abs(p / reference - 1.0) <= self.OUTLIER_TOLERANCE]
+        if not kept:
+            raise FeedError(
+                f"no consistent spot price for {asset.value}: "
+                f"{[(name, round(price, 6)) for name, price in usable]}"
+            )
         return SpotQuote(
             price=statistics.median(price for _, price in kept),
             sources=tuple(name for name, _ in kept),
             ts=time.time(),
+            quote=target,
+            basis_adjusted=adjusted,
+            usdt_usd=rate,
+            basis_bps=basis_bps,
         )
 
     async def candles(

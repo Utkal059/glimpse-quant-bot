@@ -656,12 +656,17 @@ class VolSurface:
         )
         return math.sqrt(total_variance / t_years)
 
-    def forward(self, spot: float, t_years: float) -> float:
-        """Forward at ``t_years`` implied by the nearest slice's basis to spot."""
+    def forward(self, spot: float, t_years: float, usd_to_quote: float = 1.0) -> float:
+        """Forward at ``t_years`` implied by the nearest slice's basis to spot.
+
+        Deribit forwards are in USD; ``usd_to_quote`` re-expresses them in the
+        currency ``spot`` is quoted in (``1 / usdt_usd`` for USDT), so the carry
+        is not contaminated by the USDT/USD basis.
+        """
         near, _, _ = self._bracket(t_years)
-        if near.t_years <= 0.0 or spot <= 0.0:
+        if near.t_years <= 0.0 or spot <= 0.0 or usd_to_quote <= 0.0:
             return spot
-        annual_basis = math.log(near.forward / spot) / near.t_years
+        annual_basis = math.log(near.forward * usd_to_quote / spot) / near.t_years
         return spot * math.exp(float(np.clip(annual_basis, -1.0, 1.0)) * t_years)
 
     def vol(self, strikes: FloatArray, forward: float, t_years: float) -> FloatArray:

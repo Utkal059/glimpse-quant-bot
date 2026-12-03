@@ -373,7 +373,7 @@ async def cmd_record(args: argparse.Namespace) -> int:
     )
     shares = ShareRecorder(out_dir / SHARES_FILENAME)
     client = make_client(settings, "dry_run")
-    hub = MarketDataHub(settings.assets, enable_websocket=False)
+    hub = MarketDataHub.for_settings(settings, enable_websocket=False)
     data = BacktestData()
     topics: dict[int, TopicMeta] = {}
     batches: dict[str, AssetType] = {}

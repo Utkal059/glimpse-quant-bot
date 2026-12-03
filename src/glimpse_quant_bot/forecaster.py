@@ -531,6 +531,12 @@ class FastInputs:
     """Taker-sell / taker-buy intensity state from 1-minute bars."""
     micro_offset: float | None = None
     """``ln(P_micro / mid)`` of the level-1 book."""
+    basis_adjusted: bool = True
+    """``False`` when ``spot`` pools USD and USDT quotes unconverted."""
+    usd_to_quote: float | None = 1.0
+    """Multiplier from USD (Deribit forwards) into the spot's currency; ``None`` if unknown."""
+    basis_bps: float | None = None
+    """Diagnostic USDT-minus-USD venue basis in basis points."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -553,9 +559,18 @@ class EnsembleForecast:
     """KL radius ``eps`` for robust Kelly: ``floor + per_jsd * JSD`` (nats)."""
     diagnostics: Mapping[str, float] = field(default_factory=dict)
     """Kernel, flow and calibration state behind this forecast."""
+    pooled_raw: Mapping[int, float] | None = None
+    """The pool after the weights and before the temperature; the calibrator
+    fits ``tau`` on this. ``None`` means no temperature was applied, so it
+    equals ``probabilities``."""
 
     def probability(self, option_id: int) -> float:
         return self.probabilities.get(option_id, 0.0)
+
+    @property
+    def untempered(self) -> Mapping[int, float]:
+        """What the temperature calibrator must be fitted on (never the tempered pool)."""
+        return self.probabilities if self.pooled_raw is None else self.pooled_raw
 
 
 def fit_slow(
@@ -763,10 +778,22 @@ def build_forecast(
         if extra_drift != 0.0:
             diagnostics["cascade_drift_sigmas"] = extra_drift / sigma
 
+    basis_unadjusted = not fast.basis_adjusted
+    if basis_unadjusted:
+        diagnostics["basis_unadjusted"] = 1.0
+    if fast.basis_bps is not None:
+        diagnostics["spot_basis_bps"] = fast.basis_bps
+
     cdfs: dict[str, Cdf] = {}
     surface = fast.surface
     if topic.asset.has_listed_options and surface is not None:
-        forward = surface.forward(spot, t_years)
+        if fast.usd_to_quote is None:
+            # A USD forward against a non-USD spot with no rate: anchor as-is, flagged.
+            basis_unadjusted = True
+            diagnostics["forward_basis_unadjusted"] = 1.0
+        forward = surface.forward(
+            spot, t_years, 1.0 if fast.usd_to_quote is None else fast.usd_to_quote
+        )
         rnd = risk_neutral_distribution(forward, t_years, surface)
         if settings.enable_pricing_kernel:
             physical, kernel = physical_distribution(
@@ -854,18 +881,26 @@ def build_forecast(
     total = sum(raw.values())
     if total <= 0.0:
         raise ForecastError(f"ensemble puts no mass inside the buckets of topic {topic.topic_id}")
-    pooled = np.array([raw.get(bucket.option_id, 0.0) / total for bucket in topic.buckets])
+    pooled_raw = np.array([raw.get(bucket.option_id, 0.0) / total for bucket in topic.buckets])
+    pooled = pooled_raw
     tau = 1.0 if calibration is None else calibration.temperature
     if abs(tau - 1.0) > 1.0e-9:
-        pooled = apply_temperature(pooled, tau)
+        # ``tau`` is absolute for the raw pool; the raw pool is what gets stored.
+        pooled = apply_temperature(pooled_raw, tau)
         diagnostics["temperature"] = tau
     probabilities = {bucket.option_id: float(pooled[i]) for i, bucket in enumerate(topic.buckets)}
+    raw_probabilities = {
+        bucket.option_id: float(pooled_raw[i]) for i, bucket in enumerate(topic.buckets)
+    }
 
     pool_weights = [weights[name] for name in names]
     disagreement = jensen_shannon([component_arrays[name] for name in names], pool_weights)
     weight_entropy = -sum(w * math.log(w) for w in pool_weights if w > 0.0)
     jsd_nats = disagreement * weight_entropy
     ambiguity = settings.ambiguity_floor + settings.ambiguity_per_jsd * jsd_nats
+    if basis_unadjusted:
+        # The anchor may sit a USDT/USD basis (~10 bp) away from the settlement price.
+        ambiguity += settings.basis_ambiguity_nats
     kelly_multiplier = float(
         np.clip(1.0 - 2.0 * disagreement, settings.kelly_disagreement_floor, 1.0)
     )
@@ -892,6 +927,7 @@ def build_forecast(
         spot_sources=fast.sources,
         ambiguity=ambiguity,
         diagnostics=diagnostics,
+        pooled_raw=raw_probabilities,
     )
 
 
@@ -1013,6 +1049,9 @@ class EnsembleForecaster:
                 flow=cached.flow,
                 cascade=cached.cascade,
                 micro_offset=cached.micro_offset,
+                basis_adjusted=spot.basis_adjusted,
+                usd_to_quote=spot.usd_to_quote,
+                basis_bps=spot.basis_bps,
             )
         settings = self._settings
         wants_minute_bars = settings.enable_flow_signals or settings.enable_cascade_signals
@@ -1060,6 +1099,9 @@ class EnsembleForecaster:
             flow=flow,
             cascade=cascade,
             micro_offset=micro_offset,
+            basis_adjusted=spot.basis_adjusted,
+            usd_to_quote=spot.usd_to_quote,
+            basis_bps=spot.basis_bps,
         )
         self._fast[asset] = fresh
         return fresh

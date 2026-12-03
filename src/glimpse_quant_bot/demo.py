@@ -99,7 +99,7 @@ async def run_demo(
 ) -> DemoReport:
     """Scan, rank, price, gate and paper-execute. Returns everything for the report."""
     now = time.time()
-    hub = MarketDataHub(settings.assets, enable_websocket=False)
+    hub = MarketDataHub.for_settings(settings, enable_websocket=False)
     forecaster = EnsembleForecaster(hub, settings)
     risk = RiskManager(settings, ledger, MODE)
     router = ExecutionRouter(client, ledger, risk, MODE)

@@ -250,6 +250,10 @@ class _FakeHub:
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         return None
 
+    @classmethod
+    def for_settings(cls, *args: Any, **kwargs: Any) -> _FakeHub:
+        return cls()
+
     async def spot(self, asset: AssetType) -> Any:
         raise FeedError("offline test")
 

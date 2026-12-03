@@ -267,9 +267,7 @@ class GlimpseQuantStrategy(Strategy):
         self.mode: Mode = mode
         self._clock = clock
         self._ledger = ledger or Ledger(settings.ledger_path, settings.audit_path)
-        self._hub = hub or MarketDataHub(
-            settings.assets, enable_websocket=settings.enable_spot_websocket
-        )
+        self._hub = hub or MarketDataHub.for_settings(settings)
         self._forecaster = EnsembleForecaster(self._hub, settings)
         self._risk = RiskManager(settings, self._ledger, mode, clock)
         self._local = LocalEstimator(
@@ -540,7 +538,7 @@ class GlimpseQuantStrategy(Strategy):
             PendingForecast(
                 key=OnlineCalibrator.key_for(topic.asset.value, topic.batch_id),
                 components=forecast.components,
-                pooled=forecast.probabilities,
+                pooled_raw=forecast.untempered,
                 option_ids=tuple(bucket.option_id for bucket in topic.buckets),
                 end_time_utc=topic.end_time_utc,
                 batch_id=topic.batch_id,

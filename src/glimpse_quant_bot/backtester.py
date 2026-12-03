@@ -702,7 +702,7 @@ class Backtester:
                         PendingForecast(
                             key=key,
                             components=forecast.components,
-                            pooled=forecast.probabilities,
+                            pooled_raw=forecast.untempered,
                             option_ids=tuple(bucket.option_id for bucket in meta.buckets),
                             end_time_utc=meta.end_time_utc,
                             batch_id=meta.batch_id,

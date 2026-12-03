@@ -32,6 +32,14 @@ converges in a few steps; ``tau`` is clipped to ``[0.5, 2]`` and shrunk toward 1
 as ``n / (n + n0)`` while evidence accumulates. For a Gaussian bucket vector,
 ``tau`` is exactly a ``1 / sqrt(tau)`` rescaling of the forecast's spread.
 
+``tau`` is fitted on the *raw* pool (after the weights, before any
+temperature) and applied to the raw pool as an absolute temperature. Fitting
+on the forecast that was already tempered would be wrong: tempering composes
+(``(p^t1)^t2 = p^(t1 t2)`` up to normalisation), so the loop "fit ``t`` on
+``p^t``, apply ``t`` to ``p``" settles at ``sqrt(tau*)`` instead of ``tau*``.
+Persisted state therefore carries ``version: 2``; a version 1 file's buffer
+holds tempered vectors and is dropped on load (weights are kept).
+
 State is keyed by ``"<ASSET>:<batch_id>"`` (hourly and daily markets of one
 asset learn separately) and persisted as JSON.
 """
@@ -55,6 +63,8 @@ FloatArray = npt.NDArray[np.float64]
 
 TAU_BOUNDS = (0.5, 2.0)
 PROBABILITY_FLOOR = 1.0e-6
+STATE_VERSION = 2
+"""Version 2 buffers hold raw (untempered) pools; version 1 held tempered ones."""
 
 
 def calibration_prior(settings: Settings) -> dict[str, float]:
@@ -88,24 +98,38 @@ def apply_temperature(probabilities: FloatArray, tau: float) -> FloatArray:
 
 
 def fit_temperature(records: list[tuple[FloatArray, int]], discount: float, ridge: float) -> float:
-    """Newton on the convex discounted log score (``records`` oldest first)."""
+    """Newton on the convex discounted log score (``records`` oldest first).
+
+    ``records`` must hold *raw* (untempered) pools: the result is an absolute
+    temperature for the raw pool (see the module docstring). Records are
+    grouped by bucket count and each group is evaluated as one matrix.
+    """
     if not records:
         return 1.0
     n = len(records)
     decay = discount ** np.arange(n - 1, -1, -1, dtype=np.float64)
-    logs = [np.log(np.maximum(p, PROBABILITY_FLOOR)) for p, _ in records]
+    groups: dict[int, list[int]] = {}
+    for index, (p, _) in enumerate(records):
+        groups.setdefault(int(p.size), []).append(index)
+    blocks: list[tuple[FloatArray, FloatArray, FloatArray]] = []
+    for indices in groups.values():
+        logs = np.log(np.maximum(np.stack([records[i][0] for i in indices]), PROBABILITY_FLOOR))
+        winners = np.array([records[i][1] for i in indices])
+        observed = logs[np.arange(len(indices)), winners]
+        blocks.append((decay[indices], logs, observed))
     tau = 1.0
     for _ in range(30):
         grad = 2.0 * ridge * (tau - 1.0)
         hess = 2.0 * ridge
-        for weight, log_p, (_, y) in zip(decay, logs, records, strict=True):
-            z = tau * log_p
-            z = z - float(np.max(z))
+        for weight, logs, observed in blocks:
+            z = tau * logs
+            z = z - z.max(axis=1, keepdims=True)
             q = np.exp(z)
-            q = q / float(q.sum())
-            mean = float(q @ log_p)
-            grad += weight * (-float(log_p[y]) + mean)
-            hess += weight * max(float(q @ (log_p * log_p)) - mean * mean, 0.0)
+            q = q / q.sum(axis=1, keepdims=True)
+            mean = (q * logs).sum(axis=1)
+            second = (q * logs * logs).sum(axis=1)
+            grad += float(weight @ (mean - observed))
+            hess += float(weight @ np.maximum(second - mean * mean, 0.0))
         if hess <= 0.0:
             break
         step = grad / hess
@@ -121,6 +145,8 @@ class _KeyState:
     n: int = 0
     buffer: deque[tuple[FloatArray, int]] = field(default_factory=deque)
     tau: float = 1.0
+    tau_n: int = 0
+    """Resolved topics behind ``tau`` (raw-pool records only; reset with a v1 buffer)."""
     brier: dict[str, float] = field(default_factory=dict)
     """EW average Brier per component (diagnostic)."""
 
@@ -138,7 +164,8 @@ class CalibrationView:
 class PendingForecast:
     key: str
     components: Mapping[str, Mapping[int, float]]
-    pooled: Mapping[int, float]
+    pooled_raw: Mapping[int, float]
+    """The pool after the weights and *before* the temperature (what ``tau`` is fitted on)."""
     option_ids: tuple[int, ...]
     end_time_utc: int
     batch_id: str
@@ -196,8 +223,10 @@ class OnlineCalibrator:
         state = self._states.get(key)
         if state is None or state.n < self._min_resolved:
             return CalibrationView(None, 1.0, 0 if state is None else state.n)
-        shrink = state.n / (state.n + self._n0)
-        tau = 1.0 + (state.tau - 1.0) * shrink
+        tau = 1.0
+        if state.tau_n >= self._min_resolved:
+            shrink = state.tau_n / (state.tau_n + self._n0)
+            tau = 1.0 + (state.tau - 1.0) * shrink
         return CalibrationView(dict(state.weights), tau, state.n)
 
     # --- learning ----------------------------------------------------------
@@ -235,12 +264,15 @@ class OnlineCalibrator:
         for name, score in scores.items():
             previous = state.brier.get(name)
             state.brier[name] = score if previous is None else 0.95 * previous + 0.05 * score
-        dense = np.array([pending.pooled.get(option_id, 0.0) for option_id in pending.option_ids])
+        dense = np.array(
+            [pending.pooled_raw.get(option_id, 0.0) for option_id in pending.option_ids]
+        )
         total_mass = float(dense.sum())
         if total_mass > 0.0:
             dense = dense / total_mass
             state.buffer.append((dense, pending.option_ids.index(winner)))
             state.tau = fit_temperature(list(state.buffer), self._discount, self._ridge)
+            state.tau_n += 1
         state.n += 1
         return scores
 
@@ -255,10 +287,17 @@ class OnlineCalibrator:
 
     def snapshot(self) -> dict[str, Any]:
         return {
+            "version": STATE_VERSION,
+            "states": self._snapshot_states(),
+        }
+
+    def _snapshot_states(self) -> dict[str, Any]:
+        return {
             key: {
                 "weights": state.weights,
                 "n": state.n,
                 "tau": state.tau,
+                "tau_n": state.tau_n,
                 "brier": state.brier,
                 "buffer": [
                     {
@@ -285,12 +324,23 @@ class OnlineCalibrator:
             data = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return
-        for key, raw in data.items():
+        if not isinstance(data, dict):
+            return
+        current = data.get("version") == STATE_VERSION and isinstance(data.get("states"), dict)
+        states: dict[str, Any] = data["states"] if current else data
+        for key, raw in states.items():
+            if not isinstance(raw, dict):
+                continue
             state = self._state(key)
             state.weights = {str(k): float(v) for k, v in raw.get("weights", {}).items()}
             state.n = int(raw.get("n", 0))
-            state.tau = float(raw.get("tau", 1.0))
             state.brier = {str(k): float(v) for k, v in raw.get("brier", {}).items()}
+            if not current:
+                # Version 1: the buffer holds tempered pools and ``tau`` was fitted
+                # on them. Keep the weights; relearn the temperature from scratch.
+                continue
+            state.tau = float(raw.get("tau", 1.0))
+            state.tau_n = int(raw.get("tau_n", 0))
             for item in raw.get("buffer", []):
                 dense = np.zeros(int(item["n"]))
                 for index, value in item["sparse"].items():
