@@ -25,6 +25,7 @@ from glimpse_quant_bot.lmsr_optimizer import (
     CostQuote,
     LocalEstimator,
     SlippageOptimizer,
+    belief_shrinkage_active,
     evaluate_exit,
     kelly_fraction,
     ladder_point,
@@ -402,3 +403,38 @@ def test_asset_classification() -> None:
     assert classify_asset("Hourly WTI/BTC Prediction Markets") is None
     assert classify_asset("Will it rain tomorrow?") is None
     assert classify_asset(None, "") is None
+
+
+def test_new_sizing_features_are_off_by_default(
+    settings: Settings, make_settings: Callable[..., Settings]
+) -> None:
+    assert settings.enable_basket_entries is False
+    assert settings.enable_belief_shrinkage is False
+    assert not belief_shrinkage_active(settings)
+    # Today's sizing is the flag off. With it on the regime holds at every lambda,
+    # 1 included, so the stake is continuous (and monotone) in lambda there.
+    assert belief_shrinkage_active(
+        make_settings(enable_belief_shrinkage=True, belief_shrinkage_lambda=1.0)
+    )
+    assert not belief_shrinkage_active(
+        make_settings(enable_belief_shrinkage=False, belief_shrinkage_lambda=0.6)
+    )
+    assert belief_shrinkage_active(
+        make_settings(enable_belief_shrinkage=True, belief_shrinkage_lambda=0.6)
+    )
+
+
+async def test_shrinkage_flag_off_leaves_the_single_path_unchanged(
+    make_settings: Callable[..., Settings], topic: TopicMeta, book: LmsrBook
+) -> None:
+    default = make_settings(min_expected_gain_sats=5.0)
+    dormant = make_settings(min_expected_gain_sats=5.0, belief_shrinkage_lambda=0.0)
+    signal = signal_for(topic, book, 200, float(book.probabilities()[199]) + 0.20)
+    results = [
+        await SlippageOptimizer(s, CountingEstimator(book, s)).optimize(
+            signal, book=book, bankroll=BANKROLL, max_cost=Millisats(15_000_000), ambiguity=2e-4
+        )
+        for s in (default, dormant)
+    ]
+    assert results[0].plan is not None
+    assert results[0] == results[1]

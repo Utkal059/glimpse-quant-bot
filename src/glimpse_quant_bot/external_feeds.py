@@ -23,6 +23,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import math
 import statistics
 import time
 from abc import ABC, abstractmethod
@@ -72,6 +73,32 @@ class OrderBook:
     @property
     def mid(self) -> float:
         return 0.5 * (self.bids[0][0] + self.asks[0][0])
+
+    @property
+    def microprice(self) -> float:
+        """Level-1 imbalance-weighted mid ``(P_b Q_a + P_a Q_b) / (Q_b + Q_a)``.
+
+        This is the first-order approximation of Stoikov's (2018) micro-price
+        ``P_micro = M + sum_i g^i(I, S)``: it moves the mid toward the side with
+        less resting size, and always lies in ``[best bid, best ask]``. The full
+        Markov-chain estimator of ``g^i`` needs event-level top-of-book data,
+        which periodic REST snapshots are not. Falls back to the mid when both
+        level-1 sizes are zero.
+        """
+        bid_price, bid_size = self.bids[0]
+        ask_price, ask_size = self.asks[0]
+        bid_size, ask_size = max(bid_size, 0.0), max(ask_size, 0.0)
+        total = bid_size + ask_size
+        if total <= 0.0:
+            return self.mid
+        return (bid_price * ask_size + ask_price * bid_size) / total
+
+    @property
+    def microprice_log_offset(self) -> float:
+        """``ln(microprice / mid)``: the micro-price correction in log units (0 for a
+        degenerate book with non-positive prices)."""
+        mid, micro = self.mid, self.microprice
+        return math.log(micro / mid) if mid > 0.0 and micro > 0.0 else 0.0
 
     def imbalance(self, band_bps: float = 15.0) -> float:
         """Depth imbalance ``(B - A) / (B + A)`` within ``band_bps`` of the mid.

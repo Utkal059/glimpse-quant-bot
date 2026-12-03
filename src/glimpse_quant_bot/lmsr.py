@@ -15,6 +15,20 @@ endpoint this replica agrees to the last reported millisat for single-leg,
 multi-leg, fractional and sell trades (see ARCHITECTURE.md), which lets the
 bot price an arbitrary number of candidate sizes with zero API requests and
 spend its rate-limit budget only on confirming the size it intends to trade.
+
+Vectorised single-bucket screen
+-------------------------------
+Buying ``k`` contracts of bucket ``i`` alone changes one coordinate of ``q``,
+so with ``b' = alpha (sum_j q_j + k)`` and ``z = q / b'`` (the *same* vector for
+every bucket at a given ``k``)::
+
+    S'  = sum_j e^{z_j} + e^{z_i} (e^{k/b'} - 1) = S [1 + w_i (e^{k/b'} - 1)]
+    C_i(k) = 100 b' [ ln S + log1p( w_i expm1(k / b') ) ],   w = softmax(z)
+
+One log-sum-exp per size prices that size on all ``n`` buckets at once
+(:func:`buy_cost_matrix`), which is what the basket uses to preselect and to
+box-bound its legs. Final costs still come from :meth:`LmsrBook.buy_cost` and
+the server estimate.
 """
 
 from __future__ import annotations
@@ -267,3 +281,134 @@ def book_from_prices(
         alpha=resolved_alpha,
         ts=ts,
     )
+
+
+# ---------------------------------------------------------------------------
+# Vectorised single-bucket screen
+# ---------------------------------------------------------------------------
+
+_MAX_EXPONENT = 700.0
+"""Largest ``k / b'`` passed to ``expm1``; beyond it the log-domain form is used."""
+
+
+def _shares_and_alpha(
+    book_or_shares: LmsrBook | FloatArray, alpha: float | None
+) -> tuple[FloatArray, float]:
+    if isinstance(book_or_shares, LmsrBook):
+        resolved = book_or_shares.alpha if alpha is None else alpha
+        return book_or_shares.shares, resolved
+    if alpha is None or alpha <= 0.0:
+        raise ValueError("alpha is required (and positive) when passing a raw share vector")
+    return np.asarray(book_or_shares, dtype=np.float64), alpha
+
+
+def _single_bucket_terms(
+    shares: FloatArray, alpha: float, sizes: FloatArray
+) -> tuple[FloatArray, FloatArray, FloatArray, FloatArray]:
+    """``(b', ln S, ln w, t)`` for every size: ``b'`` and ``ln S`` of shape ``(m, 1)``,
+    ``ln w = z - ln S`` of shape ``(m, n)`` and ``t = k / b'`` of shape ``(m, 1)``."""
+    if sizes.ndim != 1:
+        raise ValueError("sizes must be one-dimensional")
+    if np.any(sizes < 0.0):
+        raise ValueError("sizes must be non-negative")
+    total = float(shares.sum())
+    if total <= 0.0:
+        raise ValueError("total outstanding shares must be positive")
+    b_new = (alpha * (total + sizes))[:, None]
+    z = shares[None, :] / b_new
+    peak = np.max(z, axis=1, keepdims=True)
+    log_s = peak + np.log(np.exp(z - peak).sum(axis=1, keepdims=True))
+    log_w: FloatArray = z - log_s
+    t: FloatArray = sizes[:, None] / b_new
+    return b_new, log_s, log_w, t
+
+
+def _log_growth_of_sum(log_w: FloatArray, t: FloatArray) -> FloatArray:
+    """``ln(S'/S) = log1p(w_i expm1(t))``, falling back to
+    ``logaddexp(ln w_i + t, log1p(-w_i))`` where ``expm1`` would overflow."""
+    w = np.exp(log_w)
+    direct: FloatArray = np.log1p(w * np.expm1(np.minimum(t, _MAX_EXPONENT)))
+    if bool(np.all(t <= _MAX_EXPONENT)):
+        return direct
+    with np.errstate(divide="ignore"):
+        large: FloatArray = np.logaddexp(log_w + t, np.log1p(-w))
+    result: FloatArray = np.where(t <= _MAX_EXPONENT, direct, large)
+    return result
+
+
+def buy_cost_matrix(
+    book_or_shares: LmsrBook | FloatArray,
+    alpha: float | None,
+    sizes: Sequence[float] | FloatArray,
+) -> FloatArray:
+    """Cost in sats (points) of buying ``k`` contracts of one bucket, for all buckets.
+
+    Returns an array of shape ``(len(sizes), n)`` whose ``[s, i]`` entry is
+    ``C(q + k_s e_i) - C(q)`` (Glimpse whitepaper eq. 1), computed from the
+    one-coordinate identity in the module docstring::
+
+        b' = alpha (sum q + k),  z = q / b',  w = softmax(z)
+        C_i(k) = 100 b' ( logsumexp(z) + log1p(w_i expm1(k / b')) )
+
+    Derivation: only ``q_i`` moves, so ``S' = S + e^{z_i} (e^{k/b'} - 1)``; dividing
+    by ``S`` gives ``S'/S = 1 + w_i expm1(k/b')``. Commission is not included.
+    ``alpha`` may be ``None`` when an :class:`LmsrBook` is passed.
+    """
+    shares, resolved_alpha = _shares_and_alpha(book_or_shares, alpha)
+    k = np.asarray(sizes, dtype=np.float64).reshape(-1)
+    b_new, log_s, log_w, t = _single_bucket_terms(shares, resolved_alpha, k)
+    after: FloatArray = PAYOUT_POINTS * b_new * (log_s + _log_growth_of_sum(log_w, t))
+    result: FloatArray = after - cost(shares, resolved_alpha)
+    return result
+
+
+def buy_cost_vector(
+    book_or_shares: LmsrBook | FloatArray,
+    alpha: float | None,
+    indices: Sequence[int] | npt.NDArray[np.int64],
+    sizes: Sequence[float] | FloatArray,
+) -> FloatArray:
+    """Element-wise ``C(q + k_l e_{i_l}) - C(q)`` in points: bucket *index* ``i_l``
+    bought alone in size ``k_l`` (same identity as :func:`buy_cost_matrix`)."""
+    shares, resolved_alpha = _shares_and_alpha(book_or_shares, alpha)
+    k = np.asarray(sizes, dtype=np.float64).reshape(-1)
+    idx = np.asarray(indices, dtype=np.int64).reshape(-1)
+    if idx.shape != k.shape:
+        raise ValueError("indices and sizes must have the same length")
+    b_new, log_s, log_w, t = _single_bucket_terms(shares, resolved_alpha, k)
+    rows = np.arange(k.size)
+    log_wi = log_w[rows, idx][:, None]
+    after = PAYOUT_POINTS * b_new * (log_s + _log_growth_of_sum(log_wi, t))
+    result: FloatArray = after[:, 0] - cost(shares, resolved_alpha)
+    return result
+
+
+def price_after_buy_matrix(
+    book_or_shares: LmsrBook | FloatArray,
+    alpha: float | None,
+    sizes: Sequence[float] | FloatArray,
+) -> FloatArray:
+    """Marginal price of bucket ``i`` after buying ``k`` of bucket ``i`` alone, for all ``i``.
+
+    Shape ``(len(sizes), n)``. With ``w`` and ``t = k/b'`` as in
+    :func:`buy_cost_matrix` and ``r = S/S' = 1 / (1 + w_i expm1(t))``, the
+    post-trade weights are ``w'_j = r w_j`` (``j != i``) and ``w'_i = r w_i e^t``,
+    so the post-trade entropy follows without a second pass over the buckets::
+
+        H' = r (H + w_i ln w_i) - r (1 - w_i) ln r - w'_i (ln w_i + t + ln r)
+        p_i' = 100 (w'_i + alpha H')
+
+    where ``H = -sum_j w_j ln w_j`` at ``b'`` (Othman et al. 2010, LS-LMSR price).
+    """
+    shares, resolved_alpha = _shares_and_alpha(book_or_shares, alpha)
+    k = np.asarray(sizes, dtype=np.float64).reshape(-1)
+    _, _, log_w, t = _single_bucket_terms(shares, resolved_alpha, k)
+    w = np.exp(log_w)
+    entropy_b = -(w * log_w).sum(axis=1, keepdims=True)
+    log_r = -_log_growth_of_sum(log_w, t)
+    r = np.exp(log_r)
+    log_wi_new = log_w + t + log_r
+    wi_new = np.exp(log_wi_new)
+    h_new = r * (entropy_b + w * log_w) - r * (1.0 - w) * log_r - wi_new * log_wi_new
+    result: FloatArray = PAYOUT_POINTS * (wi_new + resolved_alpha * h_new)
+    return result

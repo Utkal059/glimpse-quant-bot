@@ -24,10 +24,56 @@ Inputs (all plain files, see :func:`save_dataset`):
     and, when known, the resolved option.
 ``candles.ndjson`` / ``spot.ndjson``
     History of the underlying asset.
+``shares.ndjson`` (optional)
+    Full LS-LMSR share vectors written by the ``record`` command
+    (:mod:`glimpse_quant_bot.recorder`). Older recordings without it still load.
 
-A price recording stores only the 0-100 quote of each bucket. The share vector
-is reconstructed with :func:`glimpse_quant_bot.lmsr.book_from_prices` under an
-assumed depth ``b`` (``backtest_liquidity_b``).
+Book reconstruction. When share snapshots exist, a topic's book at step ``t``
+is ``LmsrBook.from_shares(q)`` of the latest snapshot at or before ``t``
+(partial WebSocket rows merged per option), so the replay uses the venue's own
+depth ``b(q) = alpha sum_j q_j``, per topic and growing through its life.
+Without a snapshot, a price-only recording falls back to
+:func:`glimpse_quant_bot.lmsr.book_from_prices` under an assumed depth
+``b = backtest_liquidity_b`` and the venue-wide ``alpha = GLIMPSE_ALPHA`` (not
+``2 / (n ln n)`` of the bucket count: the venue runs one alpha for every
+market, see ``lmsr.GLIMPSE_ALPHA``). ``b`` is not identifiable from rounded
+quotes, which is why the fallback must assume it.
+
+The quotes are *not* the softmax weights. LS-LMSR prices carry the entropy
+overround (Othman et al. 2013, "A practical liquidity-sensitive automated
+market maker", ACM TEAC 1(3), eq. for the LS-LMSR price; Othman's thesis ch. 6,
+Props. 15-16)::
+
+    p_i = 100 [ w_i + alpha H(w) ],     sum_i p_i = 100 (1 + n alpha H(w))
+
+so normalising the quotes flattens ``w`` toward uniform. When every bucket is
+quoted the replay first applies the exact inverse (docs/QUANT_RESEARCH_UPGRADES.md
+section 3.3.1)::
+
+    w_i = p_i / 100 - (sum_j p_j / 100 - 1) / n
+
+(:func:`weights_from_quotes`, clipped at zero for rounded quotes) and rebuilds
+the book from ``100 w``, so the replay prices and the ``"market"`` reference
+are the venue's own ``w`` rather than the flattened quotes.
+
+Settlement. Without a ``resolved_option_id`` the winner is the bucket holding
+the settlement price: the latest spot sample at or before expiry, or else the
+close of a candle that closed at or before expiry, and only when that sample is
+at most ``SETTLE_MAX_STALENESS_SECONDS`` old at expiry. A topic whose winner
+cannot be determined this way -- typically one that ends after the recording
+stopped -- is *not* booked as a loss: its positions stay open at cost basis
+and are counted in ``BacktestResult.unsettled``.
+
+Scoring. At each topic's settlement the last forecast built inside the trading
+window (``min_seconds_to_expiry <= T - t <= max_horizon_hours``) and no later
+than the topic's last recorded price or share event is scored out of sample,
+pooled and per component, together with the market's own book probabilities
+at that same step, with the proper scoring rules of
+:mod:`glimpse_quant_bot.scoring` (log score, Brier, RPS, randomised PIT and
+reliability). Forecasts built on frozen data after a recording stopped are
+never scored. ``BacktestResult.scores`` is keyed ``"pool"``, each component
+name and ``"market"``; ``BacktestResult.score_lead_seconds`` holds the lead
+time of each scored forecast.
 """
 
 from __future__ import annotations
@@ -35,11 +81,13 @@ from __future__ import annotations
 import json
 import math
 from bisect import bisect_right
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
+import numpy.typing as npt
+import structlog
 from glimpse_markets.forecasting.recorder import MarketRecorder
 from glimpse_markets.money import Millisats
 
@@ -47,6 +95,7 @@ from glimpse_quant_bot.calibration import OnlineCalibrator, PendingForecast, cal
 from glimpse_quant_bot.config import Settings
 from glimpse_quant_bot.external_feeds import Candle
 from glimpse_quant_bot.forecaster import (
+    EnsembleForecast,
     FastInputs,
     ForecastError,
     SlowFit,
@@ -55,9 +104,16 @@ from glimpse_quant_bot.forecaster import (
     fit_slow,
 )
 from glimpse_quant_bot.ledger import Ledger, PositionKey
-from glimpse_quant_bot.lmsr import LmsrBook, book_from_prices
+from glimpse_quant_bot.lmsr import GLIMPSE_ALPHA, PAYOUT_POINTS, LmsrBook, book_from_prices
 from glimpse_quant_bot.lmsr_optimizer import LocalEstimator, SlippageOptimizer, evaluate_exit
+from glimpse_quant_bot.recorder import (
+    SHARES_FILENAME,
+    ShareSnapshot,
+    merge_snapshot,
+    read_share_snapshots,
+)
 from glimpse_quant_bot.risk_manager import RiskManager
+from glimpse_quant_bot.scoring import MARKET, POOL, ModelScore, ScoreBook
 from glimpse_quant_bot.types import (
     AssetType,
     Bucket,
@@ -68,8 +124,16 @@ from glimpse_quant_bot.types import (
     TopicMeta,
 )
 
+log = structlog.get_logger(__name__)
+
+FloatArray = npt.NDArray[np.float64]
+
 YEAR_SECONDS = 365.0 * 86400.0
 MIN_RECORDED_PRICE = 0.01
+SCORE_SEED = 20_240_101
+"""Seed of the randomised-PIT draws, so a replay's scores are reproducible."""
+SETTLE_MAX_STALENESS_SECONDS = 120
+"""A spot sample (or candle close) older than this at expiry cannot settle a topic."""
 PriceEvent = tuple[int, int, float]
 """``(ts, option_id, price)``."""
 
@@ -86,6 +150,8 @@ class BacktestData:
     price_events: dict[int, list[PriceEvent]] = field(default_factory=dict)
     candles: dict[AssetType, list[Candle]] = field(default_factory=dict)
     spot: dict[AssetType, list[tuple[int, float]]] = field(default_factory=dict)
+    share_snapshots: dict[int, list[ShareSnapshot]] = field(default_factory=dict)
+    """Per topic, share vectors sorted by ``ts`` (empty for price-only recordings)."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -104,6 +170,18 @@ class BacktestResult:
     commission_millisats: Millisats
     equity_curve: tuple[tuple[int, int], ...]
     records: tuple[LedgerRecord, ...]
+    scores: Mapping[str, ModelScore] = field(default_factory=dict)
+    """Out-of-sample proper scores keyed ``"pool"``, each component and ``"market"``."""
+    unsettled: int = 0
+    """Positions left open because their topic's winner could not be determined."""
+    unscored: int = 0
+    """Expired topics with a forecast but no determinable winner (not scored)."""
+    exact_book_steps: int = 0
+    """Topic-steps whose book came from a recorded share vector (exact ``b(q)``)."""
+    fallback_book_steps: int = 0
+    """Topic-steps whose book was rebuilt from prices under an assumed depth."""
+    score_lead_seconds: tuple[int, ...] = ()
+    """Seconds to expiry of each scored forecast, in scoring order."""
 
 
 # ---------------------------------------------------------------------------
@@ -112,12 +190,17 @@ class BacktestResult:
 
 
 def save_dataset(
-    data: BacktestData, directory: Path | str, include_prices: bool = True
+    data: BacktestData,
+    directory: Path | str,
+    include_prices: bool = True,
+    include_shares: bool = True,
 ) -> dict[str, Path]:
     """Write a dataset in the on-disk format :func:`load_dataset` reads.
 
-    ``include_prices=False`` leaves ``prices.ndjson`` alone -- used by the
-    ``record`` command, where the SDK's ``MarketRecorder`` has already written it.
+    ``include_prices=False`` leaves ``prices.ndjson`` alone and
+    ``include_shares=False`` leaves ``shares.ndjson`` alone -- used by the
+    ``record`` command, which streams both files while recording.
+    ``shares.ndjson`` is written only when the dataset holds share snapshots.
     """
     root = Path(directory)
     root.mkdir(parents=True, exist_ok=True)
@@ -126,7 +209,16 @@ def save_dataset(
         "meta": root / "meta.json",
         "candles": root / "candles.ndjson",
         "spot": root / "spot.ndjson",
+        "shares": root / SHARES_FILENAME,
     }
+    if include_shares and data.share_snapshots:
+        snapshots = sorted(
+            (snapshot for rows in data.share_snapshots.values() for snapshot in rows),
+            key=lambda snapshot: (snapshot.ts, snapshot.topic_id),
+        )
+        with paths["shares"].open("w", encoding="utf-8") as handle:
+            for snapshot in snapshots:
+                handle.write(json.dumps(snapshot.to_row()) + "\n")
     if include_prices:
         with paths["prices"].open("w", encoding="utf-8") as handle:
             rows = [
@@ -193,8 +285,14 @@ def load_dataset(
     meta_path: Path | str,
     candles_path: Path | str,
     spot_path: Path | str | None = None,
+    shares_path: Path | str | None = None,
 ) -> BacktestData:
-    """Load a recording. Prices go through the SDK's ``MarketRecorder.load``."""
+    """Load a recording. Prices go through the SDK's ``MarketRecorder.load``.
+
+    ``shares_path`` is optional: a missing file (older recordings) leaves
+    ``share_snapshots`` empty and the replay falls back to price reconstruction.
+    Share rows of topics absent from ``meta.json`` are ignored.
+    """
     data = BacktestData()
     meta = json.loads(Path(meta_path).read_text(encoding="utf-8"))
     for raw in meta["topics"]:
@@ -247,12 +345,60 @@ def load_dataset(
             )
         for points in data.spot.values():
             points.sort()
+    if shares_path is not None and Path(shares_path).exists():
+        for snapshot in read_share_snapshots(shares_path):
+            if snapshot.topic_id in data.topics:
+                data.share_snapshots.setdefault(snapshot.topic_id, []).append(snapshot)
+        for rows in data.share_snapshots.values():
+            rows.sort(key=lambda snapshot: snapshot.ts)  # stable: file order breaks ties
     return data
 
 
 # ---------------------------------------------------------------------------
 # Replay
 # ---------------------------------------------------------------------------
+
+
+def book_from_snapshot(
+    topic_id: int,
+    option_ids: Sequence[int],
+    shares: Mapping[int, float] | None,
+    alpha: float,
+    ts: float,
+) -> LmsrBook | None:
+    """``LmsrBook.from_shares`` of the merged share state, or ``None`` if incomplete.
+
+    The book is exact only when every bucket has a recorded share count, the
+    counts are non-negative and their sum is positive (``b(q) > 0``).
+    """
+    if not shares:
+        return None
+    values = [shares.get(option_id) for option_id in option_ids]
+    complete = [value for value in values if value is not None]
+    if len(complete) != len(values) or min(complete) < 0.0 or sum(complete) <= 0.0:
+        return None
+    return LmsrBook.from_shares(topic_id, option_ids, complete, alpha=alpha, ts=ts)
+
+
+def weights_from_quotes(prices: Sequence[float]) -> FloatArray:
+    """Softmax weights ``w`` of a fully quoted LS-LMSR book (exact inverse of its prices).
+
+    LS-LMSR quotes ``p_i = 100 [w_i + alpha H(w)]`` (Othman et al. 2013, ACM TEAC
+    1(3); thesis ch. 6), so ``sum p / 100 - 1 = n alpha H(w)`` and::
+
+        w_i = p_i / 100 - (sum_j p_j / 100 - 1) / n
+
+    exactly (docs/QUANT_RESEARCH_UPGRADES.md section 3.3.1), with no need for
+    ``alpha`` or ``b``. Rounded quotes can put a far-tail ``w_i`` slightly below
+    zero, so the result is clipped at zero (not renormalised). Quotes summing to
+    at most 100 carry no overround and are returned as ``p / 100``.
+    """
+    scaled = np.asarray(prices, dtype=np.float64) / PAYOUT_POINTS
+    if scaled.size == 0:
+        return scaled
+    overround = max(float(scaled.sum()) - 1.0, 0.0) / scaled.size
+    result: FloatArray = np.maximum(scaled - overround, 0.0)
+    return result
 
 
 def performance_metrics(
@@ -315,10 +461,30 @@ class Backtester:
         bars = [bar for bar in self._data.candles.get(asset, []) if bar.ts + interval <= ts]
         return bars[-self._settings.candle_history :]
 
+    def _settlement_price(self, asset: AssetType, end: int) -> float | None:
+        """Spot at expiry, only from a sample at most ``SETTLE_MAX_STALENESS_SECONDS`` old.
+
+        The latest spot sample at or before ``end`` is used when fresh enough;
+        otherwise the close of the latest candle that closed in
+        ``[end - SETTLE_MAX_STALENESS_SECONDS, end]``. ``None`` when neither
+        exists, e.g. for a topic that ends after the recording stopped.
+        """
+        oldest = end - SETTLE_MAX_STALENESS_SECONDS
+        points = self._data.spot.get(asset)
+        if points:
+            index = bisect_right(points, (end, math.inf)) - 1
+            if index >= 0 and points[index][0] >= oldest:
+                return points[index][1]
+        interval = self._settings.candle_interval_seconds
+        fresh = [
+            bar for bar in self._data.candles.get(asset, []) if oldest <= bar.ts + interval <= end
+        ]
+        return fresh[-1].close if fresh else None
+
     def _winner(self, topic: BacktestTopic) -> int | None:
         if topic.resolved_option_id is not None:
             return topic.resolved_option_id
-        final = self._spot_at(topic.meta.asset, topic.meta.end_time_utc)
+        final = self._settlement_price(topic.meta.asset, topic.meta.end_time_utc)
         if final is None:
             return None
         for bucket in topic.meta.buckets:
@@ -338,13 +504,43 @@ class Backtester:
         optimizer = SlippageOptimizer(settings, local)
         starting = settings.bankroll_millisats
 
+        share_events = {
+            tid: rows for tid, rows in data.share_snapshots.items() if rows and tid in data.topics
+        }
         opens = {tid: events[0][0] for tid, events in data.price_events.items() if events}
+        for tid, rows in share_events.items():
+            first = math.floor(rows[0].ts)
+            opens[tid] = min(opens.get(tid, first), first)
         if not opens:
             raise ValueError("the recording contains no prices")
         start = min(opens.values())
         end = max(topic.meta.end_time_utc for topic in data.topics.values())
+        # Last instant each topic has recorded market data: a forecast built
+        # after it rests on frozen inputs and is never scored.
+        last_data: dict[int, float] = {
+            tid: float(events[-1][0]) for tid, events in data.price_events.items() if events
+        }
+        for tid, rows in share_events.items():
+            last_data[tid] = max(last_data.get(tid, -math.inf), max(row.ts for row in rows))
+        # Book rebuild order: the price feed's topic order first (as before), then
+        # topics known only from share snapshots.
+        topic_order = [
+            *data.price_events,
+            *(tid for tid in share_events if tid not in data.price_events),
+        ]
         cursors = dict.fromkeys(opens, 0)
         latest: dict[int, dict[int, float]] = {tid: {} for tid in opens}
+        share_cursors = dict.fromkeys(share_events, 0)
+        latest_shares: dict[int, dict[int, float]] = {tid: {} for tid in share_events}
+        share_alpha: dict[int, float] = {}
+        market_books: dict[int, LmsrBook] = {}
+        last_forecasts: dict[int, tuple[EnsembleForecast, LmsrBook, int]] = {}
+        score_leads: list[int] = []
+        scorebook = ScoreBook(reference=MARKET, seed=SCORE_SEED)
+        unsettled: set[PositionKey] = set()
+        unscored = 0
+        exact_steps = 0
+        fallback_steps = 0
         slow_fits: dict[AssetType, SlowFit] = {}
         equity_curve: list[tuple[int, int]] = []
         calibrator = (
@@ -363,15 +559,21 @@ class Backtester:
             positions = ledger.positions(self._mode)
 
             # 1. Binary settlement of every position whose market has ended.
+            #    A topic whose winner is unknown is not a loss: it stays open at
+            #    cost basis and is counted as unsettled.
             for (topic_id, option_id), position in positions.items():
                 topic = data.topics[topic_id]
-                if ts < topic.meta.end_time_utc:
+                if ts < topic.meta.end_time_utc or (topic_id, option_id) in unsettled:
                     continue
                 winner = self._winner(topic)
+                if winner is None:
+                    unsettled.add((topic_id, option_id))
+                    log.warning("backtest.unsettled", topic_id=topic_id, option_id=option_id, ts=ts)
+                    continue
                 ledger.record_settlement(
                     self._mode,
                     position,
-                    won=winner is not None and option_id == winner,
+                    won=option_id == winner,
                     fee_rate=settings.fee_rate,
                     note=f"resolved to option {winner}",
                 )
@@ -385,29 +587,75 @@ class Backtester:
                         calibrator.pending.pop(topic_id, None)
                     else:
                         calibrator.resolve(topic_id, winner)
+            for topic_id in [
+                tid for tid in last_forecasts if data.topics[tid].meta.end_time_utc <= ts
+            ]:
+                forecast, market_book, lead = last_forecasts.pop(topic_id)
+                if self._score(scorebook, data.topics[topic_id], forecast, market_book):
+                    score_leads.append(lead)
+                else:
+                    unscored += 1
 
             # 2. Rebuild each active book from the recording plus our own fills.
             books.clear()
-            for topic_id, events in data.price_events.items():
-                cursor = cursors[topic_id]
+            market_books.clear()
+            for topic_id in topic_order:
+                loaded = data.topics.get(topic_id)
+                if loaded is None:
+                    continue
+                meta = loaded.meta
+                option_ids = [bucket.option_id for bucket in meta.buckets]
+                events = data.price_events.get(topic_id, [])
+                cursor = cursors.get(topic_id, 0)
                 while cursor < len(events) and events[cursor][0] <= ts:
                     latest[topic_id][events[cursor][1]] = events[cursor][2]
                     cursor += 1
-                cursors[topic_id] = cursor
-                meta = data.topics[topic_id].meta
-                if not latest[topic_id] or ts >= meta.end_time_utc:
+                if topic_id in cursors:
+                    cursors[topic_id] = cursor
+                snapshots = share_events.get(topic_id)
+                if snapshots is not None:
+                    share_cursor = share_cursors[topic_id]
+                    while share_cursor < len(snapshots) and snapshots[share_cursor].ts <= ts:
+                        merge_snapshot(latest_shares[topic_id], snapshots[share_cursor], option_ids)
+                        share_alpha[topic_id] = snapshots[share_cursor].alpha
+                        share_cursor += 1
+                    share_cursors[topic_id] = share_cursor
+                if ts >= meta.end_time_utc:
                     continue
-                option_ids = [bucket.option_id for bucket in meta.buckets]
-                prices = [latest[topic_id].get(option_id, 0.0) for option_id in option_ids]
-                book = book_from_prices(
-                    topic_id, option_ids, prices, settings.backtest_liquidity_b, ts=float(ts)
+                book = book_from_snapshot(
+                    topic_id,
+                    option_ids,
+                    latest_shares.get(topic_id),
+                    share_alpha.get(topic_id, GLIMPSE_ALPHA),
+                    float(ts),
                 )
+                if book is not None:
+                    exact_steps += 1
+                elif latest.get(topic_id):
+                    quoted = latest[topic_id]
+                    prices = [quoted.get(option_id, 0.0) for option_id in option_ids]
+                    if all(option_id in quoted for option_id in option_ids):
+                        # Undo the alpha H(w) overround so the softmax is the venue's w.
+                        prices = (PAYOUT_POINTS * weights_from_quotes(prices)).tolist()
+                    book = book_from_prices(
+                        topic_id,
+                        option_ids,
+                        prices,
+                        settings.backtest_liquidity_b,
+                        alpha=GLIMPSE_ALPHA,
+                        ts=float(ts),
+                    )
+                    fallback_steps += 1
+                else:
+                    continue
+                market_books[topic_id] = book
                 own = [
                     (option_id, position.contracts)
                     for (held_topic, option_id), position in positions.items()
                     if held_topic == topic_id
                 ]
                 books[topic_id] = book.applied(own) if own else book
+            self._observe_books(ts, books, market_books, positions)
 
             # 3. Walk-forward model state: only candles closed before `ts`.
             for asset in {data.topics[topic_id].meta.asset for topic_id in books}:
@@ -431,6 +679,20 @@ class Backtester:
                     forecast = build_forecast(meta, slow, fast, float(ts), settings, view)
                 except ForecastError:
                     continue
+                remaining = meta.seconds_to_expiry(float(ts))
+                in_window = (
+                    settings.min_seconds_to_expiry
+                    <= remaining
+                    <= settings.max_horizon_hours * 3600.0
+                )
+                if in_window and ts <= last_data.get(topic_id, -math.inf):
+                    # Scored: the last forecast the bot could have traded on,
+                    # built while the topic still had live market data.
+                    last_forecasts[topic_id] = (
+                        forecast,
+                        market_books[topic_id],
+                        meta.end_time_utc - ts,
+                    )
                 if (
                     calibrator is not None
                     and meta.seconds_to_expiry(float(ts)) >= settings.calibration_min_lead_seconds
@@ -471,12 +733,7 @@ class Backtester:
                         book = book.applied([(option_id, position.contracts)], sign=-1.0)
                         books[topic_id] = book
 
-                remaining = meta.seconds_to_expiry(float(ts))
-                if not (
-                    settings.min_seconds_to_expiry
-                    <= remaining
-                    <= settings.max_horizon_hours * 3600.0
-                ):
+                if not in_window:
                     continue
                 if not risk.entries_allowed:
                     continue
@@ -548,7 +805,61 @@ class Backtester:
             commission_millisats=summary.commission_millisats,
             equity_curve=tuple(equity_curve),
             records=records,
+            scores=scorebook.summary(),
+            unsettled=len(unsettled),
+            unscored=unscored,
+            exact_book_steps=exact_steps,
+            fallback_book_steps=fallback_steps,
+            score_lead_seconds=tuple(score_leads),
         )
+
+    def _observe_books(
+        self,
+        ts: int,
+        books: Mapping[int, LmsrBook],
+        market_books: Mapping[int, LmsrBook],
+        positions: Mapping[PositionKey, Position],
+    ) -> None:
+        """Hook run once per step after the books are rebuilt (no-op; for tests).
+
+        ``market_books`` are the recorded books at ``ts``; ``books`` are the same
+        with ``positions`` (the bot's own holdings) applied on top.
+        """
+
+    def _score(
+        self,
+        scorebook: ScoreBook,
+        topic: BacktestTopic,
+        forecast: EnsembleForecast,
+        market: LmsrBook,
+    ) -> bool:
+        """Score the last in-window forecast and the market book against the winner.
+
+        Buckets are put in ascending strike order (the ranked scores need it).
+        Returns ``False`` when the winner is unknown or not one of the buckets.
+        """
+        winner = self._winner(topic)
+        ordered = sorted(topic.meta.buckets, key=lambda bucket: (bucket.lo, bucket.hi))
+        option_ids = [bucket.option_id for bucket in ordered]
+        if winner is None or winner not in option_ids:
+            return False
+        market_probabilities = market.probabilities()
+        candidates: dict[str, list[float]] = {
+            POOL: [forecast.probability(option_id) for option_id in option_ids],
+            MARKET: [
+                float(market_probabilities[market.index_of(option_id)]) for option_id in option_ids
+            ],
+        }
+        for name, component in forecast.components.items():
+            key = name if name not in candidates else f"component:{name}"
+            candidates[key] = [component.get(option_id, 0.0) for option_id in option_ids]
+        usable = {
+            name: values
+            for name, values in candidates.items()
+            if all(math.isfinite(value) and value >= 0.0 for value in values) and sum(values) > 0.0
+        }
+        scorebook.add(topic.meta.topic_id, usable, option_ids.index(winner))
+        return True
 
     @staticmethod
     def _liquidation_value(

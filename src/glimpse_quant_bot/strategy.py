@@ -24,16 +24,19 @@ estimates per candidate that passes the local screen, 1 call per fill, and one
 
 from __future__ import annotations
 
+import json
 import time
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Literal
 
 import httpx
+import pydantic
 import structlog
 from glimpse_markets import (
     AsyncClient,
     GlimpseAPIError,
+    GlimpseError,
     GlimpseRateLimitError,
     MarketUpdate,
     QuoteMode,
@@ -51,7 +54,7 @@ from glimpse_quant_bot.calibration import (
 )
 from glimpse_quant_bot.coherence import cover_arbitrage, frank_wolfe_projection, linked_groups
 from glimpse_quant_bot.config import Settings
-from glimpse_quant_bot.execution import ExecutionRouter
+from glimpse_quant_bot.execution import ExecutionRouter, key_paths
 from glimpse_quant_bot.external_feeds import FeedError, MarketDataHub
 from glimpse_quant_bot.forecaster import (
     EnsembleForecast,
@@ -64,14 +67,13 @@ from glimpse_quant_bot.lmsr import LmsrBook
 from glimpse_quant_bot.lmsr_optimizer import (
     EstimateError,
     LocalEstimator,
+    MultiBucketKellyOptimizer,
     ServerEstimator,
     SlippageOptimizer,
-    basket_plan,
     basket_plan_from_legs,
     evaluate_exit,
 )
 from glimpse_quant_bot.risk_manager import SHARE_TOLERANCE, RiskManager
-from glimpse_quant_bot.robust_kelly import optimize_basket
 from glimpse_quant_bot.types import (
     AssetType,
     BasketPlan,
@@ -91,9 +93,10 @@ _WALLET_KEYS = (
     "available_balance_millisats",
     "balance_millisats",
     "wallet_balance_millisats",
-    "available_balance",
-    "balance",
 )
+"""Keys whose unit is unambiguous. A bare ``balance`` could be sats or millisats
+(a 1000x sizing error either way), so it is read only when configured through
+``wallet_key`` + ``wallet_unit``."""
 
 
 @dataclass(slots=True)
@@ -199,18 +202,54 @@ def book_from_update(topic: TopicMeta, data: MarketUpdateData, now: float) -> Lm
     )
 
 
-def parse_wallet_millisats(payload: Any) -> Millisats | None:
-    """Best-effort read of the wallet balance (the endpoint has no published schema)."""
-    if isinstance(payload, dict):
-        for key in _WALLET_KEYS:
-            value = payload.get(key)
-            if isinstance(value, int | float) and not isinstance(value, bool):
-                return Millisats(int(value))
-        for value in payload.values():
-            found = parse_wallet_millisats(value)
-            if found is not None:
-                return found
-    return None
+def _wallet_number(value: Any) -> float | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int | float):
+        number = float(value)
+    elif isinstance(value, str):
+        try:
+            number = float(value)
+        except ValueError:
+            return None
+    else:
+        return None
+    finite = number == number and abs(number) != float("inf")
+    return number if finite and number >= 0 else None
+
+
+def parse_wallet_millisats(
+    payload: Any, key: str | None = None, unit: Literal["msat", "sat"] | None = None
+) -> Millisats | None:
+    """Read the wallet balance (the endpoint has no published schema).
+
+    Without ``key`` only the unambiguous ``*_millisats`` keys in ``_WALLET_KEYS``
+    are accepted. With ``key`` that key is searched depth-first and converted
+    from ``unit`` (``msat`` when the key ends in ``_millisats``). Anything else
+    returns ``None``; in live mode that blocks entries rather than sizing on a
+    guessed bankroll.
+    """
+    keys = (key,) if key else _WALLET_KEYS
+    scale = 1000.0 if (key and unit == "sat") else 1.0
+
+    def search(node: Any) -> Millisats | None:
+        if isinstance(node, dict):
+            for name in keys:
+                number = _wallet_number(node.get(name))
+                if number is not None:
+                    return Millisats(round(number * scale))
+            for value in node.values():
+                found = search(value)
+                if found is not None:
+                    return found
+        elif isinstance(node, list):
+            for value in node:
+                found = search(value)
+                if found is not None:
+                    return found
+        return None
+
+    return search(payload)
 
 
 class GlimpseQuantStrategy(Strategy):
@@ -244,6 +283,8 @@ class GlimpseQuantStrategy(Strategy):
         self._router: ExecutionRouter | None = None
         self._optimizer: SlippageOptimizer | None = None
         self._wallet: Millisats | None = None
+        self._wallet_stale = False
+        self._wallet_keys_logged = False
         self._paused_until = 0.0
         self._last_slow = 0.0
         self._last_equity_snapshot = 0.0
@@ -276,7 +317,13 @@ class GlimpseQuantStrategy(Strategy):
     async def on_start(self) -> None:
         now = self._clock()
         self._router = ExecutionRouter(
-            self.client, self._ledger, self._risk, self.mode, on_trade=self.positions.invalidate
+            self.client,
+            self._ledger,
+            self._risk,
+            self.mode,
+            on_trade=self._after_trade,
+            exit_proceeds_are_net=self.settings.exit_proceeds_are_net,
+            sell_fee_rate=self.settings.fee_rate,
         )
         self._optimizer = SlippageOptimizer(self.settings, ServerEstimator(self.client))
         if not self._started:
@@ -287,6 +334,16 @@ class GlimpseQuantStrategy(Strategy):
         if self.mode == "live":
             await self._risk.reconcile(self.client, skip_topics=self._expired_topics(now))
             await self._poll_wallet()
+            if self._wallet is not None:
+                ledger_cash = int(
+                    self._ledger.cash_millisats(self.mode, self.settings.bankroll_millisats)
+                )
+                log.info(
+                    "strategy.wallet_vs_ledger",
+                    wallet_sats=int(self._wallet) / 1000,
+                    ledger_sats=ledger_cash / 1000,
+                    difference_sats=(int(self._wallet) - ledger_cash) / 1000,
+                )
         self._last_slow = now
         log.info(
             "strategy.started",
@@ -352,10 +409,23 @@ class GlimpseQuantStrategy(Strategy):
             pause = exc.retry_after or 15.0
             self._paused_until = self._clock() + pause
             log.warning("strategy.rate_limited", what=what, pause_seconds=pause)
-        except (FeedError, ForecastError, EstimateError, httpx.HTTPError) as exc:
+        except (
+            FeedError,
+            ForecastError,
+            EstimateError,
+            httpx.HTTPError,
+            pydantic.ValidationError,
+            json.JSONDecodeError,
+        ) as exc:
+            # An unparsable venue response (schema drift) is operational: log it
+            # and carry on. Trade-mutating calls treat it as ambiguous instead.
             log.warning("strategy.operational_error", what=what, error=repr(exc))
         except GlimpseAPIError as exc:
             log.error("strategy.api_error", what=what, error=str(exc))
+        except ValueError as exc:
+            # Undecodable bytes (UnicodeDecodeError), an unparsable Retry-After and
+            # similar: logged loudly, but one bad reply must not stop the runner.
+            log.error("strategy.unreadable_value", what=what, error=repr(exc))
 
     # --- portfolio state ----------------------------------------------------
 
@@ -407,12 +477,49 @@ class GlimpseQuantStrategy(Strategy):
             total += int(quote.amount_millisats) - int(quote.commission_millisats)
         return Millisats(total)
 
+    def _after_trade(self) -> None:
+        """Any trade attempt changes positions and cash: drop both caches."""
+        self.positions.invalidate()
+        if self.mode == "live":
+            self._wallet_stale = True
+
     async def _poll_wallet(self) -> None:
-        balance = parse_wallet_millisats(await self.client.wallet_balance())
+        payload = await self.client.wallet_balance()
+        if not self._wallet_keys_logged:
+            self._wallet_keys_logged = True
+            log.info("strategy.wallet_keys", keys=key_paths(payload))
+        balance = parse_wallet_millisats(
+            payload, self.settings.wallet_key, self.settings.wallet_unit
+        )
         if balance is None:
-            log.warning("strategy.wallet_unparsed")
+            # Never size on a guessed bankroll: live entries stay blocked.
+            self._wallet = None
+            log.warning(
+                "strategy.wallet_unparsed",
+                keys=key_paths(payload),
+                hint="set GQB_WALLET_KEY and GQB_WALLET_UNIT (msat|sat)",
+            )
         else:
             self._wallet = balance
+            self._wallet_stale = False
+
+    async def _wallet_fresh(self) -> bool:
+        """Live: a wallet balance read after the last trade attempt is available."""
+        if self.mode != "live":
+            return True
+        if self._wallet_stale:
+            try:
+                await self._poll_wallet()
+            except (GlimpseError, httpx.HTTPError, ValueError) as exc:
+                log.warning("strategy.wallet_poll_failed", error=repr(exc))
+        return self._wallet is not None and not self._wallet_stale
+
+    async def _live_entries_ready(self) -> bool:
+        """Live entries need a wallet balance read after the last trade attempt."""
+        if await self._wallet_fresh():
+            return True
+        log.info("strategy.entries_blocked", reason="no fresh wallet balance")
+        return False
 
     # --- entries ------------------------------------------------------------
 
@@ -463,7 +570,7 @@ class GlimpseQuantStrategy(Strategy):
         forecast = await self._forecaster.forecast(topic, now, self._calibration_view(topic))
         self._forecasts[topic.topic_id] = forecast
         self._remember(topic, forecast, now)
-        if not self._risk.entries_allowed:
+        if not self._risk.entries_allowed or not await self._live_entries_ready():
             return
 
         signals = build_signals(topic, book, forecast)
@@ -478,10 +585,14 @@ class GlimpseQuantStrategy(Strategy):
         positions = await self._open_positions(now)
         cash = self._cash()
         equity = Millisats(int(cash) + int(self._positions_value(positions)))
-        if settings.enable_basket_entries and await self._try_basket(
-            topic, book, forecast, equity, cash, positions, now
-        ):
-            return
+        # One order attempt per evaluation: after any submission (filled, rejected
+        # or ambiguous) positions and cash are stale, so a second order sized on
+        # them could breach the bucket/topic caps.
+        sent_before = self._router.submissions
+        if settings.enable_basket_entries:
+            await self._try_basket(topic, book, forecast, equity, cash, positions, now)
+            if self._router.submissions != sent_before:
+                return
         for signal in candidates:
             budget = self._risk.entry_budget(
                 signal.topic_id, signal.option_id, equity, cash, positions
@@ -519,7 +630,7 @@ class GlimpseQuantStrategy(Strategy):
                 continue
             if await self._router.enter(plan) is not None:
                 self.fills += 1
-                break
+            break
 
     async def _try_basket(
         self,
@@ -531,41 +642,42 @@ class GlimpseQuantStrategy(Strategy):
         positions: dict[PositionKey, Position],
         now: float,
     ) -> bool:
-        """Robust-Kelly corridor basket on one topic; ``True`` if one was sent."""
+        """Simultaneous multi-bucket Kelly basket on one topic; ``True`` if one was sent.
+
+        Sizing, caps (bucket cap net of holdings, topic and cash budget as hard
+        bounds), the fee floor and the ``/trades/estimate`` confirmation live in
+        :class:`MultiBucketKellyOptimizer`; the risk gatekeeper has the last word.
+        """
         settings = self.settings
         if self._router is None:
             return False
-        held_in_topic = sum(
-            int(p.cost_basis_millisats)
-            for (tid, _), p in positions.items()
-            if tid == topic.topic_id
-        )
-        room = min(int(int(equity) * settings.max_topic_fraction) - held_in_topic, int(cash))
-        solution = optimize_basket(
+        names = {bucket.option_id: bucket.name for bucket in topic.buckets}
+        result = await MultiBucketKellyOptimizer(settings, ServerEstimator(self.client)).optimize(
             book,
             forecast.probabilities,
-            sub_bankroll_points=int(equity)
-            / 1000.0
-            * settings.kelly_fraction
-            * forecast.kelly_multiplier,
-            max_cost_points=room / 1000.0 / (1.0 + settings.fee_rate),
-            fee_rate=settings.fee_rate,
-            ambiguity=forecast.ambiguity,
-            max_legs=settings.basket_max_legs,
-            min_leg_contracts=settings.basket_min_leg_contracts,
-            max_leg_contracts=settings.ladder_max_contracts,
-        )
-        if solution is None or len(solution.legs) < 2:
-            return False
-        names = {bucket.option_id: bucket.name for bucket in topic.buckets}
-        quote = await ServerEstimator(self.client).quote_buy(topic.topic_id, solution.leg_tuples)
-        plan = basket_plan(
-            solution,
             names,
-            settings,
-            cost_millisats=quote.amount_millisats,
-            commission_millisats=quote.commission_millisats,
+            positions=positions,
+            equity=equity,
+            cash=cash,
+            kelly_multiplier=forecast.kelly_multiplier,
+            ambiguity=forecast.ambiguity,
         )
+        if result.plan is None:
+            if result.confirmed_quote is not None:
+                self._ledger.record_event(
+                    self.mode,
+                    RecordKind.ESTIMATE,
+                    f"basket rejected: {result.rejection}",
+                    payload={
+                        "legs": ([] if result.solution is None else result.solution.leg_tuples),
+                        "cost_millisats": int(result.confirmed_quote.amount_millisats),
+                        "commission_millisats": int(result.confirmed_quote.commission_millisats),
+                    },
+                    topic_id=topic.topic_id,
+                )
+            log.debug("strategy.basket_rejected", topic_id=topic.topic_id, reason=result.rejection)
+            return False
+        plan = result.plan
         self._ledger.record_event(
             self.mode,
             RecordKind.ESTIMATE,
@@ -579,7 +691,11 @@ class GlimpseQuantStrategy(Strategy):
             },
             topic_id=topic.topic_id,
         )
-        decision = self._risk.check_basket(plan, topic, equity, cash, positions, now)
+        if len(plan.legs) == 1:
+            # A lone leg is a single-bucket entry: full per-trade gates and the single route.
+            decision = self._risk.check_entry(plan.legs[0], topic, equity, cash, positions, now)
+        else:
+            decision = self._risk.check_basket(plan, topic, equity, cash, positions, now)
         if not decision.approved:
             self._ledger.record_event(
                 self.mode,
@@ -588,6 +704,11 @@ class GlimpseQuantStrategy(Strategy):
                 topic_id=topic.topic_id,
             )
             return False
+        if len(plan.legs) == 1:
+            if await self._router.enter(plan.legs[0]) is None:
+                return False
+            self.fills += 1
+            return True
         records = await self._router.enter_baskets([plan])
         self.fills += len(records)
         return bool(records)
@@ -611,12 +732,17 @@ class GlimpseQuantStrategy(Strategy):
 
     async def _mark_and_exit(self, now: float) -> None:
         positions = await self._open_positions(now)
-        cash = self._cash()
-        value = self._positions_value(positions)
-        self._risk.update_equity(Millisats(int(cash) + int(value)), now)
-        if now - self._last_equity_snapshot >= EQUITY_SNAPSHOT_SECONDS:
-            self._last_equity_snapshot = now
-            self._ledger.record_equity(self.mode, cash, value)
+        if await self._wallet_fresh():
+            cash = self._cash()
+            value = self._positions_value(positions)
+            self._risk.update_equity(Millisats(int(cash) + int(value)), now)
+            if now - self._last_equity_snapshot >= EQUITY_SNAPSHOT_SECONDS:
+                self._last_equity_snapshot = now
+                self._ledger.record_equity(self.mode, cash, value)
+        else:
+            # A pre-trade wallet next to post-trade positions double-counts or
+            # drops the trade and can trip the drawdown breaker: skip the mark.
+            log.info("strategy.mark_skipped", reason="no fresh wallet balance")
         if self._router is None:
             return
         for (topic_id, option_id), position in positions.items():
@@ -766,7 +892,11 @@ class GlimpseQuantStrategy(Strategy):
                     "divergence_points": projection.divergence_points,
                 },
             )
-            if self.settings.enable_cross_topic_arbitrage and self._risk.entries_allowed:
+            if (
+                self.settings.enable_cross_topic_arbitrage
+                and self._risk.entries_allowed
+                and await self._live_entries_ready()
+            ):
                 await self._execute_cover(arbitrage.legs, now)
 
     async def _execute_cover(

@@ -28,6 +28,7 @@ on the next timer tick.
 
 from __future__ import annotations
 
+import asyncio
 import time
 from collections import deque
 from collections.abc import Callable, Collection, Mapping, Sequence
@@ -126,6 +127,9 @@ class RiskManager:
         self._mode: Mode = mode
         self._clock = clock
         self._lock_reason: str | None = None
+        self._inflight = 0
+        self._pending: list[TradeIntent] = []
+        self._reconcile_mutex = asyncio.Lock()
         self._breaker_reason: str | None = None
         self._day: str | None = None
         self._day_peak = 0
@@ -149,6 +153,42 @@ class RiskManager:
                 self._mode, RecordKind.RISK_EVENT, f"trading locked: {reason}"
             )
         self._lock_reason = reason
+
+    # --- in-flight orders ----------------------------------------------------
+    # on_quote and on_tick run as sibling tasks, so one task's reconcile can
+    # overlap another task's order. Reconciliation therefore (1) waits until no
+    # trade-mutating request is in flight, (2) runs one at a time, and (3) folds
+    # in the intents of every order whose outcome is unknown, so an order is
+    # never adopted at zero cost while its intent is known.
+
+    @property
+    def inflight(self) -> int:
+        return self._inflight
+
+    def begin_order(self) -> None:
+        self._inflight += 1
+
+    def end_order(self) -> None:
+        self._inflight = max(0, self._inflight - 1)
+
+    def add_pending(self, intents: Sequence[TradeIntent]) -> None:
+        """Remember orders whose outcome is unknown until a reconcile resolves them."""
+        for intent in intents:
+            if not any(intent is known for known in self._pending):
+                self._pending.append(intent)
+
+    @property
+    def pending(self) -> tuple[TradeIntent, ...]:
+        return tuple(self._pending)
+
+    async def _wait_idle(self, timeout: float) -> bool:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        while self._inflight > 0:
+            if loop.time() >= deadline:
+                return False
+            await asyncio.sleep(0.05)
+        return True
 
     def unlock(self, note: str) -> None:
         if self._lock_reason is not None:
@@ -387,6 +427,38 @@ class RiskManager:
         source: PortfolioSource,
         intent: TradeIntent | Sequence[TradeIntent] | None = None,
         skip_topics: Collection[int] = (),
+        idle_timeout: float = 30.0,
+    ) -> ReconcileReport:
+        """Serialised, in-flight-aware reconciliation (see :meth:`_reconcile_once`).
+
+        Locks first, so no new order starts; then waits up to ``idle_timeout``
+        seconds for requests already in flight to finish (their replies are
+        booked before the portfolio is read). Pending intents from earlier
+        ambiguous or cancelled orders are matched too, and cleared once a
+        reconcile succeeds.
+        """
+        if not self.locked:
+            self.lock("reconciling against portfolio_active()")
+        given: list[TradeIntent] = (
+            [] if intent is None else [intent] if isinstance(intent, TradeIntent) else list(intent)
+        )
+        async with self._reconcile_mutex:
+            if not await self._wait_idle(idle_timeout):
+                note = f"{self._inflight} order(s) still in flight, trading stays locked"
+                log.error("risk.reconcile_deferred", inflight=self._inflight)
+                self._ledger.record_event(self._mode, RecordKind.RECONCILE, note)
+                return ReconcileReport(ok=False, landed=None, discrepancies=(), note=note)
+            merged = given + [p for p in self._pending if not any(p is g for g in given)]
+            report = await self._reconcile_once(source, merged or None, skip_topics)
+            if report.ok:
+                self._pending = [p for p in self._pending if not any(p is m for m in merged)]
+            return report
+
+    async def _reconcile_once(
+        self,
+        source: PortfolioSource,
+        intent: TradeIntent | Sequence[TradeIntent] | None = None,
+        skip_topics: Collection[int] = (),
     ) -> ReconcileReport:
         """Align the ledger with the exchange's open positions.
 
@@ -400,7 +472,9 @@ class RiskManager:
             self.lock("reconciling against portfolio_active()")
         try:
             portfolio = await source.portfolio_active()
-        except (GlimpseError, httpx.HTTPError) as exc:
+        except (GlimpseError, httpx.HTTPError, ValueError) as exc:
+            # ValueError covers an unparsable 2xx (pydantic.ValidationError,
+            # json.JSONDecodeError): stay locked rather than crash the runner.
             note = f"portfolio_active() failed, trading stays locked: {exc!r}"
             log.error("risk.reconcile_failed", error=repr(exc))
             self._ledger.record_event(self._mode, RecordKind.RECONCILE, note)

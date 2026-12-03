@@ -9,7 +9,7 @@ Either one alone leaves the bot paper-trading through ``/trades/estimate``.
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from glimpse_markets.money import Millisats, sats_to_millisats
 from pydantic import Field, SecretStr, field_validator, model_validator
@@ -104,6 +104,36 @@ class Settings(BaseSettings):
     toxicity_tail_kappa: float = Field(default=1.0, ge=0, le=5)
     toxicity_variance_kappa: float = Field(default=0.15, ge=0, le=0.5)
 
+    # --- Options smile model (options_density.py) ---------------------------
+    # "quadratic" is the original weighted quadratic in z with Lee-capped
+    # linear-variance wings; "ssvi" is the ATM-anchored, butterfly-free SSVI
+    # slice (Gatheral-Jacquier 2014) with a closed-form CDF, falling back to the
+    # quadratic slice when a chain is too thin. Off until A/B-tested in replay.
+    options_smile_model: Literal["quadratic", "ssvi"] = "quadratic"
+
+    # --- Aggressive-flow cascades (cascade.py) ------------------------------
+    # Exponential-kernel (Hawkes-type) intensities of taker-sell and taker-buy
+    # volume from Binance 1-minute bars. When enabled they scale the HAR
+    # variance by the Hawkes conditional-expectation multiplier and, during a
+    # sell-side cascade, skew the skewed-t left. Off by default: shadow first.
+    enable_cascade_signals: bool = False
+    cascade_half_life_minutes: float = Field(default=5.0, gt=0, le=120)
+    cascade_relaxation_minutes: float = Field(default=60.0, gt=0, le=1440)
+    cascade_threshold: float = Field(default=2.0, ge=1, le=20)
+    cascade_ratio_cap: float = Field(default=8.0, gt=1, le=50)
+    cascade_variance_floor: float = Field(default=0.6, gt=0, le=1)
+    cascade_variance_cap: float = Field(default=2.5, ge=1, le=10)
+    cascade_skew: float = Field(default=0.10, ge=0, le=0.5)
+    cascade_tail_kappa: float = Field(default=0.0, ge=0, le=5)
+    cascade_drift_sigmas: float = Field(default=0.0, ge=0, le=0.25)
+
+    # --- Micro-price spot anchor --------------------------------------------
+    # Level-1 imbalance-weighted micro-price offset applied to the spot anchor
+    # for horizons up to `microprice_max_horizon_hours`. Bounded by half the
+    # anchor book's spread, so its effect is small by construction.
+    enable_microprice_anchor: bool = False
+    microprice_max_horizon_hours: float = Field(default=4.0, gt=0, le=30)
+
     # --- Online calibration (calibration.py) --------------------------------
     enable_calibration: bool = True
     calibration_eta: float = Field(default=0.25, gt=0, le=0.25)
@@ -142,12 +172,29 @@ class Settings(BaseSettings):
     basket_max_legs: int = Field(default=12, ge=2, le=40)
     basket_min_leg_contracts: float = Field(default=1.0, gt=0)
     enable_cross_topic_arbitrage: bool = False
+    # Belief shrinkage toward the market (Beygelzimer, Langford and Pennock
+    # 2012, eq. 3: lambda-fractional Kelly == full Kelly at the belief
+    # lambda p + (1 - lambda) w). When on, sizing uses the shrunk belief and
+    # the KL radius is set to zero so uncertainty is not counted twice.
+    enable_belief_shrinkage: bool = False
+    belief_shrinkage_lambda: float = Field(default=0.6, ge=0, le=1)
     max_bucket_fraction: float = Field(default=0.15, gt=0, le=1)
     max_topic_fraction: float = Field(default=0.35, gt=0, le=1)
     daily_drawdown_limit: float = Field(default=0.06, gt=0, lt=1)
     max_open_positions: int = Field(default=12, ge=1)
     max_orders_per_minute: int = Field(default=6, ge=1)
     reentry_cooldown_seconds: float = Field(default=120.0, ge=0)
+
+    # --- Live wallet and exit parsing --------------------------------------
+    # The wallet and exit endpoints have no published schema. The wallet is
+    # read only from keys ending in "_millisats" unless `wallet_key` (searched
+    # depth-first) and its `wallet_unit` are configured; an unreadable wallet
+    # blocks live entries. `exit_proceeds_are_net` says whether the exit
+    # response's proceeds already have the commission taken off; when unset it
+    # is inferred per fill from the pre-trade estimate.
+    wallet_key: str | None = None
+    wallet_unit: Literal["msat", "sat"] | None = None
+    exit_proceeds_are_net: bool | None = None
 
     # --- Exit rules ---------------------------------------------------------
     take_profit_gap_points: float = Field(default=1.0, ge=0)
@@ -202,6 +249,14 @@ class Settings(BaseSettings):
             raise ValueError("fallback ensemble weights must not all be zero")
         if self.min_seconds_to_expiry >= self.max_horizon_hours * 3600:
             raise ValueError("min_seconds_to_expiry must be below max_horizon_hours")
+        if self.wallet_unit is not None and not self.wallet_key:
+            raise ValueError("wallet_unit needs wallet_key")
+        if (
+            self.wallet_key
+            and self.wallet_unit is None
+            and not self.wallet_key.endswith("_millisats")
+        ):
+            raise ValueError("wallet_key without a _millisats suffix needs wallet_unit (msat|sat)")
         return self
 
     # --- Derived values -----------------------------------------------------

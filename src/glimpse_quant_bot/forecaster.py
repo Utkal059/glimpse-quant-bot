@@ -29,6 +29,22 @@ with the SDK's own ``bucket_probabilities`` / ``probability_between``.
 The cross-model Jensen-Shannon divergence is reported as ``disagreement`` and
 shrinks the Kelly fraction: when the models disagree about where the mass is,
 the bot bets smaller.
+
+Two optional short-horizon adjustments sit in front of the pool (both off by
+default; their state is reported in ``diagnostics`` whenever data exist):
+
+* **Aggressive-flow cascades** (:mod:`glimpse_quant_bot.cascade`): the
+  physical variance is scaled by ``max(m_cascade(h), m_vpin)`` when
+  ``m_cascade >= 1`` and by ``m_cascade + (m_vpin - 1)`` below (never a
+  product), the skewed-t ``gamma`` by ``exp(c_skew (s_buy - s_sell) g(h))`` with
+  a median-preserving re-centring so a sell cascade fattens the left tail
+  without lifting the median, the tail index takes ``min(nu_vpin, nu_cascade)``
+  and an optional drift ``c_drift (s_buy - s_sell) g(h) sigma_h`` is added.
+* **Micro-price anchor**: for horizons up to ``microprice_max_horizon_hours``
+  the density anchor becomes ``S exp(ln(P_micro / M))`` with the level-1
+  imbalance-weighted micro-price (first-order Stoikov 2018). The reported
+  ``EnsembleForecast.spot`` stays the observed spot; the anchor is reported
+  as ``diagnostics["microprice_anchor"]``.
 """
 
 from __future__ import annotations
@@ -47,9 +63,18 @@ from glimpse_markets.forecasting.signal import bucket_probabilities as sdk_bucke
 from glimpse_markets.models import QuoteOutcome
 from glimpse_markets.money import PriceUnits
 from scipy.optimize import minimize
-from scipy.special import gammaln, stdtr
+from scipy.special import gammaln, stdtr, stdtrit
 
 from glimpse_quant_bot.calibration import CalibrationView, apply_temperature
+from glimpse_quant_bot.cascade import (
+    CascadeState,
+    cascade_drift,
+    cascade_skew_multiplier,
+    cascade_state_from_candles,
+    cascade_tail_excess,
+    cascade_variance_multiplier,
+    combine_variance_multipliers,
+)
 from glimpse_quant_bot.config import Settings
 from glimpse_quant_bot.external_feeds import Candle, MarketDataHub
 from glimpse_quant_bot.flow_toxicity import (
@@ -357,6 +382,27 @@ class SkewStudentT:
         variance = (nu / (nu - 2.0)) * (g**3 + g**-3) / (g + 1.0 / g) - mean**2
         return mean, math.sqrt(variance)
 
+    def median(self) -> float:
+        """Median of the standardised variable, in closed form.
+
+        The raw two-piece variable has ``P(y < 0) = 1 / (gamma^2 + 1)``, so its
+        median lies on the right piece when ``gamma >= 1``::
+
+            y_med = gamma T_nu^{-1}(1/2 + (gamma^2 - 1) / (4 gamma^2))     gamma >= 1
+            y_med = T_nu^{-1}((gamma^2 + 1) / 4) / gamma                  gamma <  1
+
+        and the standardised median is ``(y_med - mean) / spread``. It is zero at
+        ``gamma = 1``, positive for ``gamma < 1`` (the long left tail pulls the
+        mean further down than the median) and negative for ``gamma > 1``.
+        """
+        g = self.gamma
+        if g >= 1.0:
+            raw = g * float(stdtrit(self.nu, 0.5 + (g * g - 1.0) / (4.0 * g * g)))
+        else:
+            raw = float(stdtrit(self.nu, (g * g + 1.0) / 4.0)) / g
+        mean, spread = self._moments()
+        return (raw - mean) / spread
+
     def cdf(self, standardised: FloatArray) -> FloatArray:
         mean, spread = self._moments()
         y = mean + spread * standardised
@@ -380,30 +426,61 @@ def microstructure_cdf(
     flow_drift: float | None = None,
     toxicity_excess: float = 0.0,
     tail_kappa: float = 0.0,
+    skew_multiplier: float = 1.0,
+    extra_drift: float = 0.0,
+    cascade_tail_excess: float = 0.0,
+    cascade_tail_kappa: float = 0.0,
 ) -> FloatArray:
     """CDF of the terminal price under the HAR + microstructure skewed-t model.
 
     ``flow_drift`` (integrated-OFI drift, log units) replaces the static depth
     imbalance drift when available; ``toxicity_excess`` fattens the tails via
     ``nu_tox = 4.2 + (nu - 4.2) exp(-tail_kappa * s)``.
+
+    Cascade inputs (:mod:`glimpse_quant_bot.cascade`): ``skew_multiplier``
+    scales the Fernandez-Steel ``gamma`` (``< 1`` skews left) and the location
+    is shifted by ``sigma (m(nu, gamma) - m(nu, gamma k))`` (standardised
+    medians, :meth:`SkewStudentT.median`) so the median of the log return does
+    not move: the skew only fattens one tail and thins the other. A sell
+    cascade therefore never lifts the median above spot, and its variance
+    bump adds mass below spot. ``extra_drift`` is added to the location, and
+    ``cascade_tail_excess`` gives a second tail index by the same rule; the
+    fatter one wins, ``nu = min(nu_tox, nu_cascade)``. The defaults reproduce
+    the output without cascade inputs bit for bit.
     """
     sigma = math.sqrt(max(variance, 1.0e-16))
     horizon_kurtosis = float(
         np.clip(bar_excess_kurtosis / math.sqrt(max(horizon_bars, 0.05)), 0.03, 30.0)
     )
-    nu = float(np.clip(4.0 + 6.0 / horizon_kurtosis, 4.2, 200.0))
-    nu = toxic_tail_index(nu, toxicity_excess, tail_kappa)
+    base_nu = float(np.clip(4.0 + 6.0 / horizon_kurtosis, 4.2, 200.0))
+    nu = toxic_tail_index(base_nu, toxicity_excess, tail_kappa)
+    if cascade_tail_excess > 0.0 and cascade_tail_kappa > 0.0:
+        nu = min(nu, toxic_tail_index(base_nu, cascade_tail_excess, cascade_tail_kappa))
     gamma = (
         math.exp(-FUNDING_SKEW * math.tanh(funding_rate / FUNDING_REFERENCE))
         if funding_rate is not None
         else 1.0
     )
+    # The standardised skewed-t has zero mean, so changing gamma alone moves
+    # the median against the new tail. The cascade skew is made median
+    # preserving: ``recentre = m(nu, gamma) - m(nu, gamma k)`` (standardised
+    # medians) is added to the location, so only the tails change shape.
+    recentre = 0.0
+    if skew_multiplier != 1.0:
+        skewed = gamma * skew_multiplier
+        base_median = SkewStudentT(nu=nu, gamma=gamma).median()
+        recentre = base_median - SkewStudentT(nu=nu, gamma=skewed).median()
+        gamma = skewed
     drift = 0.0
     if flow_drift is not None:
         drift = flow_drift
     elif imbalance is not None:
         decay = math.sqrt(min(1.0, IMBALANCE_HORIZON_SECONDS / max(horizon_seconds, 1.0)))
         drift = IMBALANCE_DRIFT * float(np.clip(imbalance, -1.0, 1.0)) * sigma * decay
+    if extra_drift != 0.0:
+        drift = drift + extra_drift
+    if recentre != 0.0:
+        drift = drift + recentre * sigma
     location = drift - 0.5 * variance
     standardised = (np.log(np.maximum(prices, 1.0e-12) / spot) - location) / sigma
     return SkewStudentT(nu=nu, gamma=gamma).cdf(standardised)
@@ -450,6 +527,10 @@ class FastInputs:
     sources: tuple[str, ...]
     ts: float
     flow: FlowSignal | None = None
+    cascade: CascadeState | None = None
+    """Taker-sell / taker-buy intensity state from 1-minute bars."""
+    micro_offset: float | None = None
+    """``ln(P_micro / mid)`` of the level-1 book."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -602,9 +683,22 @@ def build_forecast(
     if fast.spot <= 0.0 or not topic.buckets:
         raise ForecastError(f"topic {topic.topic_id} has no usable spot or buckets")
 
+    # ``spot`` below is the density anchor; the forecast reports the observed
+    # ``fast.spot`` so tickers never show a horizon-dependent adjusted price.
     spot = fast.spot
     horizon_bars = horizon_seconds / slow.interval_seconds
     diagnostics: dict[str, float] = {}
+
+    # Micro-price anchor: short horizons only, bounded by half the L1 spread.
+    if fast.micro_offset is not None:
+        diagnostics["microprice_offset_bp"] = 1.0e4 * fast.micro_offset
+        if (
+            settings.enable_microprice_anchor
+            and horizon_seconds <= settings.microprice_max_horizon_hours * 3600.0
+        ):
+            spot = spot * math.exp(fast.micro_offset)
+            diagnostics["microprice_applied"] = 1.0
+            diagnostics["microprice_anchor"] = spot
 
     # Flow toxicity scales the physical variance before anything consumes it.
     toxicity_excess = 0.0
@@ -614,9 +708,39 @@ def build_forecast(
         toxicity_excess = flow.toxicity.excess
         diagnostics["vpin"] = flow.toxicity.vpin
         diagnostics["vpin_percentile"] = flow.toxicity.percentile
-    variance = slow.variance(horizon_bars) * toxic_variance_multiplier(
+    variance_multiplier = toxic_variance_multiplier(
         toxicity_excess, settings.toxicity_variance_kappa
     )
+
+    # Aggressive-flow cascades: always reported, applied only when enabled.
+    cascade = fast.cascade
+    relaxation_seconds = settings.cascade_relaxation_minutes * 60.0
+    cascade_on = settings.enable_cascade_signals and cascade is not None
+    if cascade is not None:
+        cascade_multiplier = cascade_variance_multiplier(
+            cascade,
+            horizon_seconds,
+            relaxation_seconds,
+            settings.cascade_variance_floor,
+            settings.cascade_variance_cap,
+        )
+        diagnostics["cascade_sell_ratio"] = cascade.sell_ratio
+        diagnostics["cascade_buy_ratio"] = cascade.buy_ratio
+        diagnostics["cascade_activity_ratio"] = cascade.activity_ratio
+        diagnostics["cascade_asymmetry"] = cascade.asymmetry
+        diagnostics["cascade_variance_multiplier"] = cascade_multiplier
+        diagnostics["cascade_skew_multiplier"] = cascade_skew_multiplier(
+            cascade, horizon_seconds, relaxation_seconds, settings.cascade_skew
+        )
+        if cascade_on:
+            # Never a product: the VPIN bump and the cascade multiplier measure
+            # the same excess activity and must not be stacked.
+            variance_multiplier = combine_variance_multipliers(
+                cascade_multiplier, variance_multiplier
+            )
+            diagnostics["cascade_applied"] = 1.0
+            diagnostics["variance_multiplier"] = variance_multiplier
+    variance = slow.variance(horizon_bars) * variance_multiplier
     sigma = math.sqrt(max(variance, 1.0e-16))
     t_years = horizon_seconds / YEAR_SECONDS
     if flow is not None and flow.ofi is not None:
@@ -624,6 +748,20 @@ def build_forecast(
         diagnostics["ofi"] = flow.ofi.integrated
         diagnostics["ofi_beta"] = flow.ofi.beta
         diagnostics["ofi_drift_sigmas"] = flow_drift / sigma
+
+    skew_multiplier = 1.0
+    extra_drift = 0.0
+    tail_excess = 0.0
+    if cascade_on and cascade is not None:
+        skew_multiplier = cascade_skew_multiplier(
+            cascade, horizon_seconds, relaxation_seconds, settings.cascade_skew
+        )
+        extra_drift = cascade_drift(
+            cascade, horizon_seconds, relaxation_seconds, sigma, settings.cascade_drift_sigmas
+        )
+        tail_excess = cascade_tail_excess(cascade, horizon_seconds, relaxation_seconds)
+        if extra_drift != 0.0:
+            diagnostics["cascade_drift_sigmas"] = extra_drift / sigma
 
     cdfs: dict[str, Cdf] = {}
     surface = fast.surface
@@ -661,6 +799,10 @@ def build_forecast(
             flow_drift=flow_drift,
             toxicity_excess=toxicity_excess,
             tail_kappa=settings.toxicity_tail_kappa,
+            skew_multiplier=skew_multiplier,
+            extra_drift=extra_drift,
+            cascade_tail_excess=tail_excess,
+            cascade_tail_kappa=settings.cascade_tail_kappa,
         )
 
     cdfs["har_microstructure"] = micro_cdf
@@ -739,7 +881,7 @@ def build_forecast(
         topic_id=topic.topic_id,
         asset=topic.asset,
         ts=now,
-        spot=spot,
+        spot=fast.spot,
         horizon_seconds=horizon_seconds,
         sigma=sigma,
         probabilities=probabilities,
@@ -869,17 +1011,27 @@ class EnsembleForecaster:
                 sources=spot.sources,
                 ts=cached.ts,
                 flow=cached.flow,
+                cascade=cached.cascade,
+                micro_offset=cached.micro_offset,
             )
         settings = self._settings
+        wants_minute_bars = settings.enable_flow_signals or settings.enable_cascade_signals
         book, funding, chain, minute_bars = await asyncio.gather(
             self._hub.orderbook(asset),
             self._hub.funding_rate(asset),
             self._hub.option_chain(asset),
-            self._hub.flow_candles(asset)
-            if settings.enable_flow_signals
-            else asyncio.sleep(0.0, result=()),
+            self._hub.flow_candles(asset) if wants_minute_bars else asyncio.sleep(0.0, result=()),
         )
-        imbalance = book.imbalance() if book is not None and book.bids and book.asks else None
+        has_book = book is not None and bool(book.bids) and bool(book.asks)
+        imbalance = book.imbalance() if book is not None and has_book else None
+        micro_offset = book.microprice_log_offset if book is not None and has_book else None
+        cascade = cascade_state_from_candles(
+            minute_bars,
+            settings.cascade_half_life_minutes,
+            settings.cascade_threshold,
+            settings.cascade_ratio_cap,
+            baseline_interval_seconds=settings.candle_interval_seconds,
+        )
         flow: FlowSignal | None = None
         if settings.enable_flow_signals:
             tracker = self._ofi.setdefault(asset, OfiTracker(levels=settings.ofi_levels))
@@ -895,7 +1047,9 @@ class EnsembleForecaster:
                     settings.toxicity_threshold,
                 ),
             )
-        surface = VolSurface.from_chain(chain, now) if chain else None
+        surface = (
+            VolSurface.from_chain(chain, now, model=settings.options_smile_model) if chain else None
+        )
         fresh = FastInputs(
             spot=spot.price,
             imbalance=imbalance,
@@ -904,6 +1058,8 @@ class EnsembleForecaster:
             sources=spot.sources,
             ts=now,
             flow=flow,
+            cascade=cascade,
+            micro_offset=micro_offset,
         )
         self._fast[asset] = fresh
         return fresh

@@ -13,6 +13,8 @@ from scipy.optimize import minimize
 from glimpse_quant_bot.lmsr import LmsrBook, cost
 from glimpse_quant_bot.lmsr_optimizer import kelly_fraction
 from glimpse_quant_bot.robust_kelly import (
+    _BasketProblem,
+    all_in_points,
     aumann_shapley_costs,
     kl_bernoulli,
     kl_lower_probability,
@@ -196,3 +198,51 @@ def test_basket_is_a_local_optimum(topic: TopicMeta, book: LmsrBook) -> None:
             moved = delta.copy()
             moved[i] = max(moved[i] + step, 0.0)
             assert growth(moved) <= best + 1e-7
+
+
+def test_all_in_follows_the_commission_floor() -> None:
+    assert all_in_points(0.0, 0.02, 1.0) == 0.0
+    assert all_in_points(30.0, 0.02, 1.0) == 31.0  # 1-sat minimum below the 50-sat kink
+    assert all_in_points(50.0, 0.02, 1.0) == pytest.approx(51.0)
+    assert all_in_points(200.0, 0.02, 1.0) == pytest.approx(204.0)
+
+
+@pytest.mark.parametrize(("eps", "mu"), [(0.0, 0.0), (2e-3, 0.0), (2e-3, 0.4)])
+def test_basket_gradient_matches_finite_differences(book: LmsrBook, eps: float, mu: float) -> None:
+    """Analytic gradient of ``W0 G - mu K`` (holdings, an extra held outcome, KL dual)."""
+    problem = _BasketProblem(
+        book=book,
+        support=np.array([199, 200, 201]),
+        probs=np.array([0.38, 0.36, 0.18, 0.005, 0.075]),
+        held=np.array([0.0, PI * 0.35 * 10.0, 0.0, PI * 0.35 * 5.0, 0.0]),
+        w0=35_000.0,
+        pi=PI,
+        eps=eps,
+        fee_rate=0.02,
+        min_commission=1.0,
+        base_cost=cost(book.shares, book.alpha),
+        caps=np.full(3, math.inf),
+        max_leg=400.0,
+    )
+    x = np.array([5.0, 8.0, 3.0, math.log(0.7)])
+    _, grad = problem.objective(x, 1.02, 0.0, mu)
+    for i in range(x.size):
+        step = np.zeros_like(x)
+        step[i] = 1e-3  # central differences; smaller steps hit the cost function's rounding
+        up, _ = problem.objective(x + step, 1.02, 0.0, mu)
+        down, _ = problem.objective(x - step, 1.02, 0.0, mu)
+        assert (up - down) / 2e-3 == pytest.approx(float(grad[i]), rel=1e-5, abs=1e-6)
+
+
+def test_basket_survives_a_huge_sub_bankroll(topic: TopicMeta, book: LmsrBook) -> None:
+    """Row 38: the log1p objective resolves the growth at W0 = 1e9 points."""
+    solution = optimize_basket(
+        book,
+        model_tilted(topic, book),
+        sub_bankroll_points=1.0e9,
+        max_cost_points=1.0e6,
+        fee_rate=0.02,
+        ambiguity=0.0,
+    )
+    assert solution is not None
+    assert solution.robust_growth > 0.0
